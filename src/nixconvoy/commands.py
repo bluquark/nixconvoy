@@ -757,7 +757,8 @@ def occupied(d: Path, *, invoker: bool = False) -> bool:
                 stats[pid] = (int(f[1]), int(f[2]))
     else:
         pid = 0
-        for ln in run(["lsof", "-d", "cwd", "-F", "pn"], check=False).stdout.splitlines():
+        # From /: lsof lists itself, and is gone before ps can name its parent.
+        for ln in run(["lsof", "-d", "cwd", "-F", "pn"], cwd="/", check=False).stdout.splitlines():
             if ln.startswith("p"):
                 pid = int(ln[1:])
             elif ln.startswith("n") and pid:
