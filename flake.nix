@@ -1,5 +1,5 @@
 {
-  description = "nixconvoy: clobber-safe NixOS deploys for targets shared by several checkouts";
+  description = "nixconvoy: a NixOS deployment tool designed for multitasking";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
