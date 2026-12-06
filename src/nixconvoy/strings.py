@@ -407,6 +407,8 @@ DEPLOY_STILL_WAITING = M("still waiting for {keys} ({minutes:.0f} min)")
 DEPLOY_REMOTE_SILENT = M("{remote} stopped answering while waiting for the deploy under way; {NOTHING_DONE}")
 DEPLOY_WAIT_ENDED = "...ended; probing the targets again and redoing the union"
 DEPLOY_SKIP_DRY = M("NIXCONVOY_SKIP_SWITCH=1 {DRY_FLAG}: union {union}; nothing done")
+DEPLOY_TARGET_KIND = M("{target} is a custom-switch target (flake_output, switch) in this checkout's {CONFIG_FILE} "
+                       "or in the union's, and not in the other; {NOTHING_DONE}")
 DEPLOY_SKIP = M("NIXCONVOY_SKIP_SWITCH=1: skipping probe+eval+switch (union {union})")
 DEPLOY_ANNOUNCE_FAILED = M("announcing this deploy on {remote} failed; {NOTHING_DONE}:\n{detail}")
 DEPLOY_EVALUATING = "evaluating targets..."
@@ -445,6 +447,7 @@ SWITCH_MOVED_MEANWHILE = M("{target} was switched by another deploy while this o
 SWITCH_REWRITTEN_MEANWHILE = M("{target}'s provenance was rewritten by another deploy while this one ran")
 # Appended by the target's shell to the system it found; shell-quoted there.
 SWITCH_PROVENANCE_REWRITTEN = ", its provenance rewritten by another deploy"
+SWITCH_NO_LOCK_TOOL = "neither flock nor lockf is installed there"
 SWITCH_UNCLAIMED = M("note: could not claim {target}'s provenance in {file}; until its next switch, other deploys treat its system as untracked")
 SWITCH_STALE_KIT_DROP_FAILED = M("warning: dropping {target}'s stale switch kit link failed (exit {code})")
 SWITCH_KIT_ROOT_FAILED = M("rooting the switch kit {kit} on {target} failed (exit {code}){detail}")
@@ -481,6 +484,11 @@ TARGETS_COPY_CLOSURE_FAILED = M("copying the closure to {target} failed; {NOTHIN
 TARGETS_BUILDER_SKIPPED = M("builder {host} is unusable: {problem}")
 TARGETS_NO_BUILDER = M("no usable builder among {names} ({CONFIG_FILE}: builders); {NOTHING_DONE}")
 TARGETS_DRY_ACTIVATE_FAILED = M("dry-activating the new system on {target} failed (exit {code}); {NOTHING_DONE}{detail}")
+TARGETS_STAGE_CUSTOM_FAILED = M("putting {target}'s flake output into its store failed; {NOTHING_DONE} - the changes are "
+                                "still staged{detail}")
+TARGETS_DRY_NO_MODE = M("  {target}: its switch has no dry mode (dry_activate_args = false); copied, nothing run")
+TARGETS_DRY_SAID = M("  {target}: {line}")
+TARGETS_DRY_SAID_NOTHING = "(its dry run printed nothing)"
 TARGETS_WOULD = M("  {target}: would {verb} {units}")
 TARGETS_WOULD_NOTHING = M("  {target}: would stop, restart or reload no unit")
 
@@ -800,6 +808,17 @@ CONFIG_SWITCH_GONE = M("{CONFIG_FILE}: {where} is gone: a switch's checks are [c
                        "[targets.<name>.checks.post_switch]), a table - ssh_deadline_secs = <seconds> for the "
                        "{{ ssh_deadline_secs = N }} item, internet = true, target_shell / controller_shell = [\"...\"] - "
                        "or false, switching plainly")
+CONFIG_SWITCH_SHAPE = M("{CONFIG_FILE}: targets.{name}.switch must be {{ shell = \"<statement>\", dry_activate_args = "
+                        "\"<arguments>\" }}, both required: how a target that is no NixOS system is switched to its "
+                        "flake_output (a NixOS target's post-switch checks are [targets.{name}.checks.post_switch]'s)")
+CONFIG_SWITCH_DRY_ARGS = M("{CONFIG_FILE}: targets.{name}.switch.dry_activate_args must be the arguments {DRY_FLAG} appends "
+                           "to shell, or false for a statement with no dry mode ({DRY_FLAG} then stops at the copy)")
+CONFIG_SWITCH_NO_OUTPUT = M("{CONFIG_FILE}: targets.{name}.switch needs targets.{name}.flake_output, the flake attribute "
+                            "whose store path the statement switches to (got \"{output}\")")
+CONFIG_OUTPUT_NO_SWITCH = M("{CONFIG_FILE}: targets.{name}.flake_output needs targets.{name}.switch, the statement that "
+                            "switches the target to it")
+CONFIG_SWITCH_POST = M("{CONFIG_FILE}: targets.{name}.checks.post_switch: {name} is switched by its own statement, which "
+                       "nothing can roll back, so post-switch checks do not apply; end switch.shell with the check")
 CONFIG_WORK_BRANCHES_IGNORED = M("note: {CONFIG_FILE}: work_branches is ignored (a work branch is any branch shaped like "
                                  "branch_prefix, {{local_hostname}} in it any hostname): drop the line")
 CONFIG_BRANCH_PREFIX_CHARS = M("{CONFIG_FILE}: branch_prefix may hold ASCII letters, digits, '.', '-', '_', '/' and "

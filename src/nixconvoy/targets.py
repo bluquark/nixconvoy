@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import proc, strings, term
-from .config import cfg, shell_script
+from .config import CustomSwitch, cfg, shell_script
 from .proc import Fail, die, load_json, run
 
 # Seconds one probe of a target may take, so a stalled ssh session holds
@@ -33,6 +33,8 @@ KIT_DIR: str = "/var/lib/nixconvoy/post-switch-checks"
 CURRENT_SYSTEM: str = "/run/current-system"
 SYSTEM_PROFILE: str = "/nix/var/nix/profiles/system"
 SWITCH_LOCK: str = "/tmp/nixconvoy-deploy.lock"  # noqa: S108 - every deploy shares it
+# What a custom-switch target reads as running before its first switch.
+UNSWITCHED: str = "unswitched"
 PROVENANCE_WRITER: str = "sudo -n"
 # Restricted settings for the build phase alone, honoured only from a
 # trusted user (elsewhere Nix warns and ignores them); every other nix
@@ -72,12 +74,12 @@ ROOT_NIX = ("--store", "daemon", "--extra-experimental-features", "nix-command")
 def flake_target_names() -> list[str]:
     """The deployable targets: <targets_dir>/<name>/ maps 1:1 to
     nixosConfigurations, or without targets_dir the `[targets.<name>]`
-    tables do."""
+    tables do; a custom-switch target is one by its table either way."""
     names = cfg().inventory
     if not names:
         d = cfg().targets_path
         try:
-            names = sorted(e.name for e in Path(d).iterdir() if e.is_dir())
+            names = sorted({e.name for e in Path(d).iterdir() if e.is_dir()} | set(cfg().custom_targets))
         except OSError as error:
             die(strings.TARGETS_INVENTORY_UNREADABLE(dir=d, error=error))
         if not names:
@@ -142,6 +144,36 @@ class Probe(NamedTuple):
     error: str = ""
 
 
+def state_dir(name: str) -> str:
+    """Where the custom-switch target `name` keeps what a NixOS target has
+    in CURRENT_SYSTEM and PROVENANCE_FILE, as the target's shell spells it:
+    `current` and `staged`, indirect GC roots naming the output it was last
+    switched to and the one last put in its store (root_script),
+    `provenance.json` and the switch's `lock`.  The ssh user's own (no
+    root needed), and by name: one machine may be several targets."""
+    return f'"$HOME"/.local/state/nixconvoy/{shlex.quote(name)}'
+
+
+def root_script(name: str, link: str, toplevel: str) -> str:
+    """Root `toplevel` with the store under state_dir's `link`: `staged`
+    from its copy on, so a statement that failed halfway leaves what it
+    installed pointing at a path the collector keeps; `current` once the
+    statement exits 0, which records it as what `name` runs."""
+    d = state_dir(name)
+    return f"mkdir -p {d} && nix-store --add-root {d}/{link} --indirect -r {shlex.quote(toplevel)} >/dev/null"
+
+
+def custom_cmd(target: str, toplevel: str, previous: str, statement: str, then: str = "") -> list[str]:
+    """`statement` (a custom-switch target's switch.shell) on `target` over
+    ssh, as the ssh user, under config.SHELL_PRELUDE with switch.check_env
+    in its environment; `then` (a script) runs after it, if it exits 0."""
+    from .switch import check_env  # noqa: PLC0415 - switch imports this module
+
+    env = " ".join(f"{k}={shlex.quote(v)}" for k, v in check_env(target, toplevel, previous).items())
+    script = f"{env} sh -c {shlex.quote(shell_script(statement))} </dev/null"
+    return target_cmd(target, ["sh", "-c", f"{script} && {then}" if then else script])
+
+
 def kit_link(toplevel: str) -> str:
     return f"{KIT_DIR}/{Path(toplevel).name}"
 
@@ -172,8 +204,13 @@ def parse_probe(stdout: str) -> Probe:
     return Probe(cur.strip() or None, text, provenance_digest(text))
 
 
-def probe_script() -> str:
-    """The shell of a probe, printing what parse_probe reads."""
+def probe_script(name: str = "") -> str:
+    """The shell of a probe (of the custom-switch target `name`, from its
+    state_dir), printing what parse_probe reads."""
+    if name and cfg().custom_switch(name) is not None:
+        d = state_dir(name)
+        return (f"{{ readlink {d}/current 2>/dev/null || echo {UNSWITCHED}; }} && "
+                f"{{ cat {d}/provenance.json 2>/dev/null || true; }}")
     return (f"readlink {CURRENT_SYSTEM} && "
             f"{{ cat {PROVENANCE_FILE} 2>/dev/null || true; }}")
 
@@ -181,7 +218,7 @@ def probe_script() -> str:
 def probe(name: str) -> Probe:
     """The target's running system and its provenance, in one round trip;
     running None when it cannot be read, error saying why."""
-    p = run(target_cmd(name, ["sh", "-c", probe_script()]), check=False, timeout=PROBE_TIMEOUT)
+    p = run(target_cmd(name, ["sh", "-c", probe_script(name)]), check=False, timeout=PROBE_TIMEOUT)
     if p.returncode != 0:
         # The cause is ssh's last lines; a login banner comes before them.
         said = "\n".join((p.stderr or "").strip().splitlines()[-PROBE_ERROR_LINES:])
@@ -203,6 +240,9 @@ def switched_to(name: str, toplevel: str) -> str | None:
     top = shlex.quote(toplevel)
     script = (f'[ "$(readlink {CURRENT_SYSTEM})" = {top} ] && [ "$(readlink -f {SYSTEM_PROFILE})" = {top} ] && '
               f"{{ cat {PROVENANCE_FILE} 2>/dev/null || true; }}")
+    if cfg().custom_switch(name) is not None:
+        d = state_dir(name)
+        script = f'[ "$(readlink {d}/current 2>/dev/null)" = {top} ] && {{ cat {d}/provenance.json 2>/dev/null || true; }}'
     p = run(target_cmd(name, ["sh", "-c", script]), check=False, timeout=PROBE_TIMEOUT)
     return p.stdout if p.returncode == 0 else None
 
@@ -440,6 +480,47 @@ def copy_closure(target: str, paths: list[str], quiet: bool = False, fatal: bool
             return failed(strings.TARGETS_COPY_CLOSURE_FAILED(
                 target=target,
                 detail=strings.PROC_DETAIL_LINES(output=p.stdout.strip()) if p.stdout else ""))
+    return None
+
+
+def stage_custom(target: str, out: str, drv: str, quiet: bool = False) -> None:
+    """A custom-switch target's flake output into its own store: built
+    there from its .drv closure (self-authenticating, so the ssh user need
+    not be trusted, and the target any platform), or with no derivation - a
+    path, content-addressed - copied from this machine's store, where the
+    evaluation put it - then rooted there (root_script).  A failure ends
+    the deploy."""
+    quiet = quiet or term.LIVE
+    env = {"NIX_SSHOPTS": " ".join(ssh_opts())}
+    to = ["--to", f"ssh://{ssh_address(target)}"]
+    # Every output: `out` is the derivation's default one, whatever its name.
+    build = shlex.join(["nix", *ROOT_NIX[2:], "build", "--no-link", f"{drv}^*"]) + " && " if drv else ""
+    with term.step(strings.TARGETS_COPYING_CLOSURE(target=target), part=True) as step:
+        p = run(["nix", "copy", *(["--derivation", *to, drv] if drv else [*to, out])],
+                env=env, check=False, capture=quiet, merged=True)
+        if p.returncode == 0:
+            p = run(target_cmd(target, ["sh", "-c", build + root_script(target, "staged", out)]),
+                    check=False, capture=quiet, merged=True)
+        if p.returncode != 0:
+            step.ok = False
+            die(strings.TARGETS_STAGE_CUSTOM_FAILED(
+                target=target, detail=strings.PROC_DETAIL_LINES(output=p.stdout.strip()) if p.stdout else ""))
+
+
+def dry_activate_custom(target: str, toplevel: str, previous: str, custom: CustomSwitch) -> str | None:
+    """dry_activate for a custom-switch target (its output already in its
+    store): switch.shell with dry_activate_args appended, what it prints
+    said under the target's name; nothing run when it has no dry mode."""
+    if custom.dry_activate_args is None:
+        print(strings.TARGETS_DRY_NO_MODE(target=target))
+        return None
+    p = run(custom_cmd(target, toplevel, previous, custom.statement(dry=True)), check=False, merged=True)
+    if p.returncode != 0:
+        return strings.TARGETS_DRY_ACTIVATE_FAILED(
+            target=target, code=p.returncode,
+            detail=strings.PROC_DETAIL_LINES(output=p.stdout.strip()) if p.stdout else "")
+    for line in p.stdout.splitlines() or [strings.TARGETS_DRY_SAID_NOTHING]:
+        print(strings.TARGETS_DRY_SAID(target=target, line=line))
     return None
 
 

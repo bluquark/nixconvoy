@@ -39,6 +39,11 @@ def fake_target(argv: list[str]) -> int:
             state["rooted"] = True
         case ["sh", "-c", script] if script.startswith("rm -f /var/lib/nixconvoy/post-switch-checks/new-system;"):
             state["unrooted"] = True
+        case ["sh", "-c", script] if "nix-store --add-root" in script and "/current --indirect -r" in script:
+            # A custom-switch target's statement, and the output recorded as running after it.
+            rc = int(str(state["activate_rc"]))
+            if rc == 0:
+                state["running"] = NEW
         case ["readlink", "/run/current-system"]:
             print(state["running"])
         case [h, "deadline"] if h == helper:

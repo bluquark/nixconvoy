@@ -130,6 +130,23 @@ class SwitchPolicy(Checks):
 
 
 @dataclass(frozen=True)
+class CustomSwitch:
+    """A target's `switch = { shell = "...", dry_activate_args = "..." }`: how
+    a target that is no NixOS system makes its flake_output current.
+    `shell` is one statement, run on the target over ssh as the ssh user
+    (under SHELL_PRELUDE, switch.check_env in its environment) once the
+    output is in the target's store; a zero exit is the switch.  A dry
+    activation runs it with `dry_activate_args` appended, or with None
+    (false in the file: the statement has no dry mode) stops at the copy."""
+
+    shell: str
+    dry_activate_args: str | None
+
+    def statement(self, dry: bool = False) -> str:
+        return f"{self.shell} {self.dry_activate_args}" if dry else self.shell
+
+
+@dataclass(frozen=True)
 class TargetConfig:
     # ssh address, overriding Config.ssh_address's template.
     ssh_address: str = ""
@@ -142,6 +159,11 @@ class TargetConfig:
     # Its [targets.<name>.checks.<phase>] over the fleet's; None: the fleet's.
     pre_switch: PreSwitch | None = None
     post_switch: SwitchPolicy | None = None
+    # The flake attribute whose store path the target is switched to, in
+    # place of its nixosConfiguration's toplevel: a derivation, built on the
+    # target itself, or a path. Set together with `switch`.
+    flake_output: str = ""
+    switch: CustomSwitch | None = None
 
 
 @dataclass(frozen=True)
@@ -195,7 +217,17 @@ class Config:
         return self.target(name).ssh_address or self.ssh_template.format(target=name)
 
     def switch_policy(self, name: str) -> SwitchPolicy:
-        return self.target(name).post_switch or self.post_switch
+        """A custom-switch target's is plain whatever the fleet's: nothing
+        on it could roll its statement back."""
+        t = self.target(name)
+        return SwitchPolicy(deadline=None) if t.switch is not None else t.post_switch or self.post_switch
+
+    def custom_switch(self, name: str) -> CustomSwitch | None:
+        return self.target(name).switch
+
+    @property
+    def custom_targets(self) -> list[str]:
+        return sorted(n for n, t in self.targets.items() if t.switch is not None)
 
     def pre_switch_checks(self, name: str) -> PreSwitch:
         return self.target(name).pre_switch or self.pre_switch
@@ -220,7 +252,8 @@ class Config:
     @property
     def inventory(self) -> list[str]:
         """The targets `[targets.<name>]` names; empty with targets_dir set
-        (targets.flake_target_names lists its subdirectories then).  A
+        (targets.flake_target_names lists its subdirectories then, and the
+        custom-switch targets, which need none).  A
         builder that is no target has no table: the ssh address
         template (or ~/.ssh/config) addresses it."""
         return [] if self.targets_dir else sorted(self.targets)
@@ -374,6 +407,32 @@ def _checks(t: dict[str, object], where: str,
     return pre, post
 
 
+def _custom(t: dict[str, object], name: str) -> tuple[str, CustomSwitch | None]:
+    """A target table's flake_output and switch: both, or neither."""
+    where = f"targets.{name}"
+    output = _str(t, "flake_output", where)
+    if "switch" not in t:
+        if output:
+            raise ConfigError(strings.CONFIG_OUTPUT_NO_SWITCH(name=name))
+        return "", None
+    s = t["switch"]
+    if s is False or (isinstance(s, dict) and not {"shell", "dry_activate_args"} & set(s)):
+        # The table this once was, of a switch's checks.
+        raise ConfigError(strings.CONFIG_SWITCH_GONE(where=f"[targets.{name}.switch]"))
+    if not isinstance(s, dict) or set(s) != {"shell", "dry_activate_args"}:
+        raise ConfigError(strings.CONFIG_SWITCH_SHAPE(name=name))
+    shell, args = s["shell"], s["dry_activate_args"]
+    if not isinstance(shell, str) or not shell.strip():
+        raise ConfigError(strings.CONFIG_SWITCH_SHAPE(name=name))
+    if args is not False and not (isinstance(args, str) and args.strip()):
+        raise ConfigError(strings.CONFIG_SWITCH_DRY_ARGS(name=name))
+    if not re.fullmatch(r"[A-Za-z_][\w.'\"-]*", output):
+        raise ConfigError(strings.CONFIG_SWITCH_NO_OUTPUT(name=name, output=output))
+    if "checks" in t and POST in _table(t["checks"], f"{where}.checks"):
+        raise ConfigError(strings.CONFIG_SWITCH_POST(name=name))
+    return output, CustomSwitch(shell.strip(), args.strip() if isinstance(args, str) else None)
+
+
 def _strs(t: dict[str, object], k: str, where: str) -> tuple[str, ...]:
     v = t.get(k, [])
     if not isinstance(v, list) or not all(isinstance(s, str) for s in v):
@@ -474,10 +533,9 @@ def parse(text: str) -> Config:
     for name, h in _table(doc.get("targets", {}), "targets").items():
         t = _table(h, f"targets.{name}")
         for k in t:
-            if k == "switch":
-                raise ConfigError(strings.CONFIG_SWITCH_GONE(where=f"[targets.{name}.switch]"))
-            if k not in ("ssh_address", "tags", "dir", "checks"):
+            if k not in ("ssh_address", "tags", "dir", "checks", "flake_output", "switch"):
                 raise ConfigError(strings.CONFIG_UNKNOWN_KEY(key=f"targets.{name}.{k}"))
+        flake_output, custom = _custom(t, name)
         own_pre, own_post = (_checks(_table(t["checks"], f"targets.{name}.checks"), f"targets.{name}.checks", fleet)
                              if "checks" in t else (None, None))
         d = _str(t, "dir", f"targets.{name}")
@@ -488,7 +546,8 @@ def parse(text: str) -> Config:
             raise ConfigError(strings.CONFIG_TARGET_DIR_ROOT(name=name))
         targets[name] = TargetConfig(ssh_address=_str(t, "ssh_address", f"targets.{name}"),
                                      tags=_strs(t, "tags", f"targets.{name}"), dir=d,
-                                     pre_switch=own_pre, post_switch=own_post)
+                                     pre_switch=own_pre, post_switch=own_post,
+                                     flake_output=flake_output, switch=custom)
     if not targets_dir and not targets:
         raise ConfigError(strings.CONFIG_NO_TARGETS())
     return Config(
@@ -545,6 +604,13 @@ def cfg() -> Config:
 def set_cfg(c: Config) -> None:
     global _CFG
     _CFG = c
+
+
+def reload() -> None:
+    """Have cfg() read the file again: the checkout moved under this run
+    (an undeploy's reset), and its nixconvoy.toml with it."""
+    global _CFG
+    _CFG = None
 
 
 def repo_names() -> RepoNames:

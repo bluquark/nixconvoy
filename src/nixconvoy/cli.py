@@ -264,6 +264,8 @@ def dispatch() -> None:
                     if lock is not None:
                         lock.close()
             os.chdir(here)
+            if not dry:
+                config.reload()
             if due:
                 deploy([], None, False, as_if=as_if)
             if failed:

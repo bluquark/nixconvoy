@@ -48,7 +48,7 @@ from .checkout import (
     with_main,
     work_branch_name,
 )
-from .config import SwitchPolicy, cfg, main_ref, remote_ref, repo_names
+from .config import CustomSwitch, SwitchPolicy, cfg, main_ref, remote_ref, repo_names
 from .guard import binary, decide
 from .memo import Top
 from .proc import PERF, Fail, die, dump_json, is_ancestor, load_json, out, rev
@@ -482,11 +482,16 @@ def run_deploy(filter_targets: list[str], candidates: list[str], all_targets: li
     if not skip:
         PERF.mark("probe")
         collect_probes()
-        targets.check_builder()
+        # Custom-switch targets build on themselves: a deploy of those
+        # alone asks for a builder only if its tree gate has to build.
+        if any(cfg().custom_switch(h) is None for h in candidates):
+            targets.check_builder()
 
     plan: list[str] = []
-    # Each built target's switch policy (the union's).
+    # Each built target's switch policy (the union's), and its statement
+    # when it is a custom-switch target.
     policies: dict[str, SwitchPolicy] = {}
+    customs: dict[str, CustomSwitch | None] = {}
     affected: list[str] = []
     left_alone: list[str] = []
     # The targets whose lane did not merge (a main checkout's deploy goes on without them).
@@ -628,6 +633,7 @@ def run_deploy(filter_targets: list[str], candidates: list[str], all_targets: li
         the ones it merged - the targets of each of `laned` from that
         lane's union and worktree instead: whether the deploy ends here."""
         nonlocal plan, affected, left_alone, unmerged, tops, committed, records, attested, provenances, ann, policies
+        nonlocal customs
         if skip:
             if dry:
                 print(strings.DEPLOY_SKIP_DRY(union=union))
@@ -656,6 +662,10 @@ def run_deploy(filter_targets: list[str], candidates: list[str], all_targets: li
         for h in all_targets:
             if running.get(h) is not None and h not in unmerged:
                 groups.setdefault(lane(h)[:2], []).append(h)
+                # Probed as this checkout's nixconvoy.toml has it, evaluated
+                # and switched as the union's does.
+                if (cfg().custom_switch(h) is None) != (memo.union_config(lane(h)[0]).custom_switch(h) is None):
+                    die(strings.DEPLOY_TARGET_KIND(target=h))
         PERF.mark("eval")
         with memo.memo_lock(memo.memo_dir()):
             memo.memo_prune(memo.memo_dir())
@@ -700,6 +710,7 @@ def run_deploy(filter_targets: list[str], candidates: list[str], all_targets: li
         for (gwt, gunion), hs in groups.items():
             reached |= memo.reached_targets(gwt, gunion, sorted(hs), snap or head, runs)
         policies = {h: memo.union_config(lane(h)[0]).switch_policy(h) for h in tops}
+        customs = {h: memo.union_config(lane(h)[0]).custom_switch(h) for h in tops}
         cx = Context(names=repo_names(), me=(me, str(Path.cwd())), listed=sorted(listed),
                      tips={**origin_tips(), **(as_if or {})},
                      in_flight=announced(ann.key if ann is not None else None), dead=sorted(dead),
@@ -802,14 +813,15 @@ def run_deploy(filter_targets: list[str], candidates: list[str], all_targets: li
                 if h not in records and (r := unrecorded(h, runs_now.get(h), pr.provenance, me)):
                     records[h] = r
 
-        if plan:
+        # A custom-switch target's output is built in its own store, beside the copies.
+        if built := [h for h in plan if customs[h] is None]:
             b = targets.builder_host()
             where = strings.DEPLOY_BUILD_WHERE(host=b) if b else ""
             PERF.mark("build")
-            what = ", ".join(plan)
+            what = ", ".join(built)
             with term.step(strings.DEPLOY_BUILDING(what=what, where=where),
                            strings.DEPLOY_BUILT(what=what, where=where)):
-                err = targets.build_drvs([d for h in plan for d in (tops[h].drv, tops[h].kit_drv) if d],
+                err = targets.build_drvs([d for h in built for d in (tops[h].drv, tops[h].kit_drv) if d],
                                          strings.DEPLOY_BUILD_OF(what=what))
                 if err:
                     die(strings.PROC_WITH_NOTHING_DONE(problem=err))
@@ -820,11 +832,14 @@ def run_deploy(filter_targets: list[str], candidates: list[str], all_targets: li
         PERF.mark("copy")
 
         def copy_then_dry(name: str, top: Top, quiet: bool) -> str | None:
+            if (custom := customs[name]) is not None:
+                targets.stage_custom(name, top.out, top.drv, quiet)
+                return targets.dry_activate_custom(name, top.out, running[name] or "", custom) if dry else None
             targets.copy_closure(name, [top.out, *([top.kit] if top.kit else [])], quiet)
             return targets.dry_activate(name, top.out) if dry else None
 
         tried = ", ".join(plan) if dry else ""
-        sent = ", ".join(n for n in plan if not targets.built_on(n))
+        sent = ", ".join(n for n in plan if customs[n] is not None or not targets.built_on(n))
         with term.step(strings.DEPLOY_DRY_ACTIVATING(targets=tried) if tried else "",
                        strings.DEPLOY_DRY_ACTIVATED(targets=tried) if tried
                        else strings.DEPLOY_COPIED(targets=sent) if sent else "") as copying, \
@@ -875,7 +890,8 @@ def run_deploy(filter_targets: list[str], candidates: list[str], all_targets: li
             ann.claimed += [n for n in plan if n not in ann.claimed]
         with ThreadPoolExecutor(len(plan)) as pool:
             switches = [pool.submit(switch, n, expected[n], tops[n].out, tops[n].kit, nixconvoy_switch,
-                                    len(plan) > 1, provenances[n], probed[n].digest, policies[n].statements("controller_shell"))
+                                    len(plan) > 1, provenances[n], probed[n].digest, policies[n].statements("controller_shell"),
+                                    customs[n])
                         for n in plan]
         moved: list[SwitchedMeanwhile] = []
         failed: Fail | None = None

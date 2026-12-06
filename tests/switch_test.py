@@ -262,7 +262,8 @@ class Clock:
 def scenario(name: str, *, helper: bool = True, check_ok: bool = True, activate_rc: int = 0,
              running: str = OLD, rollback_to: str = OLD, check_killed: bool = False,
              confirm_rc: int = 0, rollback_rc: int = 0,
-             nixconvoy_switch: str = "", controller: tuple[str, ...] = ()) -> tuple[str | None, dict[str, object]]:
+             nixconvoy_switch: str = "", controller: tuple[str, ...] = (),
+             custom: config.CustomSwitch | None = None) -> tuple[str | None, dict[str, object]]:
     """Run one switch; (the die message or None, the target's final state)."""
     state_file = Path(os.environ["FAKE_TARGET_STATE"])
     state_file.write_text(proc.dump_json({
@@ -274,7 +275,7 @@ def scenario(name: str, *, helper: bool = True, check_ok: bool = True, activate_
     died: str | None = None
     try:
         switch.switch("testhost", OLD, NEW, KIT if helper else "", nixconvoy_switch or guard.binary("nixconvoy-switch"),
-                      provenance=PROVENANCE, controller_checks=controller)
+                      provenance=PROVENANCE, controller_checks=controller, custom=custom)
     except (proc.Fail, switch.SwitchedMeanwhile) as e:
         died = str(e).splitlines()[0]
     say(f"{name}: {died or 'switched'}")
@@ -379,6 +380,20 @@ def switch_scenarios(d: Path) -> None:
     assert died is None and s["running"] == NEW and s["profile"] == NEW and not s["rooted"], (died, s)
     assert s.get("unrooted"), s
     assert s.get("provenance") == PROVENANCE, s
+
+    # A custom-switch target: its statement over ssh in its environment
+    # and nothing else - no kit, profile or unit - the output recorded as
+    # running once it exits 0; one that fails leaves the target as it was.
+    run_it = config.CustomSwitch('"$NIXCONVOY_TOPLEVEL/run"', "--dry-run")
+    died, s = scenario("custom", helper=False, custom=run_it)
+    assert died is None and s["running"] == NEW and s["profile"] == OLD and not s.get("unrooted"), (died, s)
+    assert s.get("provenance") == PROVENANCE, s
+    calls = s["calls"]
+    assert isinstance(calls, list) and [c[:2] for c in calls] == [["sh", "-c"]], calls
+    assert (f"NIXCONVOY_TARGET=testhost NIXCONVOY_TOPLEVEL={NEW} NIXCONVOY_PREVIOUS={OLD} sh -c " in calls[0][2]
+            and '"$NIXCONVOY_TOPLEVEL/run"' in calls[0][2] and "--dry-run" not in calls[0][2]), calls
+    died, s = scenario("custom fails", helper=False, activate_rc=3, custom=run_it)
+    assert died is not None and "testhost" in died and s["running"] == OLD and "provenance" not in s, (died, s)
 
     # Raised (switch.SwitchedMeanwhile), for the deploy to probe and plan again.
     died, s = scenario("moved", running="/nix/store/other")
@@ -623,6 +638,24 @@ def target_cases() -> None:
                           (toml('[switch]\ndeadline_secs = 20\n'), "[switch] is gone"),
                           (toml('[switch]\nauto_rollback_checks = false\n'), "[switch] is gone: a switch's checks are [checks.post_switch]"),
                           (toml('[targets.a.switch]\nauto_rollback_checks = false\n'), "[targets.a.switch] is gone"),
+                          (toml('[targets.a]\nswitch = false\n'), "[targets.a.switch] is gone"),
+                          (toml('[targets.a.switch]\n'), "[targets.a.switch] is gone"),
+                          (toml('[targets.a]\nflake_output = "x"\n'), "targets.a.flake_output needs targets.a.switch"),
+                          (toml('[targets.a]\nswitch = { shell = "x", dry_activate_args = false }\n'),
+                           "targets.a.switch needs targets.a.flake_output"),
+                          (toml('[targets.a]\nflake_output = "x y"\nswitch = { shell = "x", dry_activate_args = false }\n'),
+                           "targets.a.switch needs targets.a.flake_output"),
+                          (toml('[targets.a]\nflake_output = "x"\nswitch = { shell = "x" }\n'), "both required"),
+                          (toml('[targets.a]\nflake_output = "x"\nswitch = { shell = "", dry_activate_args = false }\n'),
+                           "both required"),
+                          (toml('[targets.a]\nflake_output = "x"\nswitch = { shell = "x", dry_activate_args = false, '
+                                'user = "root" }\n'), "both required"),
+                          (toml('[targets.a]\nflake_output = "x"\nswitch = { shell = "x", dry_activate_args = true }\n'),
+                           "dry_activate_args must be the arguments --dry-activate appends"),
+                          (toml('[targets.a]\nflake_output = "x"\nswitch = { shell = "x", dry_activate_args = "" }\n'),
+                           "dry_activate_args must be the arguments --dry-activate appends"),
+                          (toml('[targets.a]\nflake_output = "x"\nswitch = { shell = "x", dry_activate_args = false }\n'
+                                'checks = { post_switch = false }\n'), "post-switch checks do not apply"),
                           (toml('[checks.post_switch]\nauto_rollback_checks = false\n'), "post_switch.auto_rollback_checks is gone"),
                           (toml('[checks.post_switch]\nssh = true\n'), "post_switch.ssh is no post_switch check"),
                           (toml('[checks.post_switch]\ninternet = true\n'), "has checks but no ssh_deadline_secs"),
@@ -727,6 +760,38 @@ def target_cases() -> None:
             assert "nixconvoy init" in str(e), e
         else:
             raise AssertionError("loaded without a file")
+    # A custom-switch target: its flake_output and statement, a plain
+    # switch whatever the fleet's policy (its pre-switch checks still the
+    # fleet's and its own), a target by its table beside targets_dir's.
+    c = config.parse(toml('[checks.post_switch]\nssh_deadline_secs = 5\ninternet = true\n'
+                          '[checks.pre_switch]\ntarget_shell = ["fleet"]\n'
+                          '[targets.mac]\nflake_output = "dotfiles.mac"\n'
+                          'switch = { shell = \'"$NIXCONVOY_TOPLEVEL/run"\', dry_activate_args = "--dry-run" }\n'
+                          'checks = { pre_switch = { target_shell = ["own"] } }\n'
+                          '[targets.box]\nflake_output = \'outputs."box-1"\'\n'
+                          'switch = { shell = "true", dry_activate_args = false }\n'))
+    mac, box = c.custom_switch("mac"), c.custom_switch("box")
+    assert mac is not None and mac.statement() == '"$NIXCONVOY_TOPLEVEL/run"', mac
+    assert mac.statement(dry=True) == '"$NIXCONVOY_TOPLEVEL/run" --dry-run', mac
+    assert box is not None and box.dry_activate_args is None and c.custom_switch("a") is None
+    assert c.target("mac").flake_output == "dotfiles.mac" and c.target("box").flake_output == 'outputs."box-1"'
+    assert c.switch_policy("mac") == Policy((), None) and c.switch_policy("a").confirmed
+    assert c.pre_switch_checks("mac").statements("target_shell") == ("fleet", "own")
+    assert c.custom_targets == ["box", "mac"]
+    with tempfile.TemporaryDirectory() as repo:
+        (Path(repo) / "hosts" / "a").mkdir(parents=True)
+        with contextlib.chdir(repo), mock.patch.object(config, "_CFG", c):
+            assert targets.flake_target_names() == ["a", "box", "mac"]
+            assert targets.UNSWITCHED in targets.probe_script("mac") and "/run/current-system" in targets.probe_script("a")
+        # The file as an undeploy's reset left it is read once reload says so.
+        (Path(repo) / "nixconvoy.toml").write_text(toml('[targets.mac]\nflake_output = "mac"\n'
+                                                        'switch = { shell = "true", dry_activate_args = false }\n'))
+        with mock.patch.object(config, "_ROOT", Path(repo)), mock.patch.object(config, "_CFG", None):
+            assert config.cfg().custom_targets == ["mac"]
+            (Path(repo) / "nixconvoy.toml").write_text(toml())
+            assert config.cfg().custom_targets == ["mac"]
+            config.reload()
+            assert config.cfg().custom_targets == []
     say("targets: ok")
 
 
@@ -815,6 +880,24 @@ def memo_cases() -> None:
         memo.memo_prune(Path(d))
         assert log.exists() and memo.tree_proven(log, "lint", "c" * 40)
     assert memo.memo_entry({"out": "o", "drv": "d", "protected": {}}) == memo.Top("o", "d", "", "")
+    # A custom-switch target's flake output with no derivation (a path) is
+    # an entry for as long as the path is there; its key and what of
+    # nixconvoy.toml reaches it name the output and the statement.
+    with tempfile.TemporaryDirectory() as d:
+        held, entries = Path(d) / "held", Path(d) / "memo"
+        held.write_text("")
+        entries.mkdir()
+        memo.memo_write(entries / "kept.json", memo.Top(str(held), "", "", ""))
+        memo.memo_write(entries / "gone.json", memo.Top(str(Path(d) / "collected"), "", "", ""))
+        memo.memo_prune(entries)
+        assert (entries / "kept.json").exists() and not (entries / "gone.json").exists()
+        custom = '[targets.mac]\nflake_output = "{}"\nswitch = {{ shell = "{}", dry_activate_args = false }}\n'
+        (Path(d) / "nixconvoy.toml").write_text(toml(custom.format("dotfiles.mac", "run")))
+        assert memo.kit_part(d, "mac") == "output dotfiles.mac"
+        was = memo.switch_inputs(memo.union_config(d), "mac")
+        assert was != memo.switch_inputs(config.parse(toml(custom.format("dotfiles.mac", "run --more"))), "mac")
+        assert was != memo.switch_inputs(config.parse(toml(custom.format("other", "run"))), "mac")
+        assert was == memo.switch_inputs(config.parse(toml(custom.format("dotfiles.mac", "run"))), "mac")
     assert memo.memo_entry({"out": "o"}) is None
     assert targets.unit_changes("would restart the following units: nftables.service, nginx.service\n"
                                 "would reload the following units: postgresql.service\n"
@@ -1051,6 +1134,71 @@ def guard_cases(d: Path) -> None:
         point(cur, OLD)  # staged for a reboot
         assert targets.switched_to("a", NEW) is None
         point(cur, NEW)
+
+    # A custom-switch target's guard and probe (custom_guard_script, flock
+    # or lockf as this machine has), its state under the ssh user's home:
+    # never switched it reads as UNSWITCHED; a claim stands once `current`
+    # names the output, a probe from before it waits on the lock and is
+    # refused, and a statement that failed puts the provenance back.
+    config.set_cfg(config.parse(toml('[targets.mac]\nflake_output = "mac"\n'
+                                     'switch = { shell = "true", dry_activate_args = false }\n')))
+    home = d / "home"
+    home.mkdir()
+    at_home = {**os.environ, "HOME": str(home)}
+    state = home / ".local" / "state" / "nixconvoy" / "mac"
+
+    def cprobe() -> targets.Probe:
+        return targets.parse_probe(subprocess.run(["sh", "-c", targets.probe_script("mac")], capture_output=True,
+                                                  text=True, check=True, env=at_home).stdout)
+
+    def cguard(expected: str, top: str, digest: str) -> subprocess.Popen[str]:
+        return subprocess.Popen(["sh", "-c", switch.custom_guard_script("mac", expected, top, digest)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=at_home)
+
+    fresh = cprobe()
+    assert fresh.running == targets.UNSWITCHED and fresh.provenance == "", fresh
+    g = cguard(targets.UNSWITCHED, NEW, fresh.digest)
+    assert lock(g, provenance_line(NEW)) == "WROTE"
+    waiting = cguard(targets.UNSWITCHED, "/nix/store/b-system", fresh.digest)
+    point(state / "current", NEW)  # the statement exited 0 (root_script)
+    assert until_eof(g) == ""
+    assert lock(waiting, provenance_line("/nix/store/b-system")) == f"MOVED {NEW}"
+    until_eof(waiting)
+    ran = cprobe()
+    assert ran.running == NEW and '"toplevel": "/nix/store/new-system"' in ran.provenance, ran
+    assert lanes.running_record("mac", ran.provenance, ran.running) is not None
+    g = cguard(NEW, "/nix/store/c-system", ran.digest)
+    assert lock(g, provenance_line("/nix/store/c-system")) == "WROTE"
+    until_eof(g)  # its statement failed: `current` still names NEW
+    assert cprobe() == ran
+    g = cguard(NEW, "/nix/store/c-system", fresh.digest)
+    assert lock(g, "") == f"MOVED {NEW}, its provenance rewritten by another deploy"
+    until_eof(g)
+    # The statement as the target runs it (custom_cmd), nix-store played
+    # by a link: in its environment, no previous on a first switch, and
+    # the output recorded only once it exits 0.
+    bin_ = d / "custom-tools"
+    bin_.mkdir()
+    (bin_ / "nix-store").write_text('#!/bin/sh\nln -sfn "$5" "$2"\n')
+    (bin_ / "nix-store").chmod(0o755)
+    there = {**at_home, "PATH": f"{bin_}:{os.environ['PATH']}"}
+    with mock.patch.object(targets, "target_cmd", lambda _name, argv, **_kw: argv):
+        def statement(previous: str, text: str) -> int:
+            return subprocess.run(targets.custom_cmd("mac", "/nix/store/d-system", previous, text,
+                                                     then=targets.root_script("mac", "current", "/nix/store/d-system")),
+                                  check=False, env=there).returncode
+        said = 'echo "$NIXCONVOY_TARGET $NIXCONVOY_TOPLEVEL [$NIXCONVOY_PREVIOUS]" >"$HOME/said"'
+        assert statement(NEW, f"{said}; false | true") != 0 and cprobe().running == NEW  # the prelude's pipefail
+        assert (home / "said").read_text() == f"mac /nix/store/d-system [{NEW}]\n"
+        assert statement(targets.UNSWITCHED, said) == 0 and cprobe().running == "/nix/store/d-system"
+        assert (home / "said").read_text() == "mac /nix/store/d-system []\n"
+        assert targets.switched_to("mac", NEW) is None
+        # Rooted as staged from its copy on, whatever the statement then does.
+        assert subprocess.run(["sh", "-c", targets.root_script("mac", "staged", "/nix/store/e-system")],
+                              check=False, env=there).returncode == 0
+        assert (state / "staged").readlink() == Path("/nix/store/e-system") and cprobe().running == "/nix/store/d-system"
+        with mock.patch.dict(os.environ, HOME=str(home)):
+            assert targets.switched_to("mac", "/nix/store/d-system") == ran.provenance
 
     # The kit's rooting script: switched plainly, the system's own link goes
     # (`own`, which the store holds, so the prune alone would keep it); either

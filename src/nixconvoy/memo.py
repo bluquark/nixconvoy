@@ -54,7 +54,8 @@ MEMO_LOCK = threading.Lock()
 class Top(NamedTuple):
     """A target's evaluated toplevel and its switch kit (nix/kit.nix,
     evaluated against the target's own pkgs: "" for a target switched
-    plainly)."""
+    plainly).  A custom-switch target's is its flake output, `drv` "" when
+    that is a path rather than a derivation."""
     out: str
     drv: str
     kit: str
@@ -99,8 +100,35 @@ def memo_root(path: Path, kit: bool = False) -> Path:
 
 def root_entry(path: Path, ent: Top) -> bool:
     """Whether `path`'s entry's .drvs (the toplevel's and the kit's) are
-    rooted, registering what is not (root_drv)."""
+    rooted, registering what is not (root_drv) - or, of a flake output
+    with no derivation, the path itself (root_out)."""
+    if not ent.drv:
+        return root_out(path, ent.out)
     return root_drv(path, ent.drv) and (not ent.kit_drv or root_drv(path, ent.kit_drv, kit=True))
+
+
+def root_out(path: Path, out: str) -> bool:
+    """root_drv for a store path that is no derivation's output (the
+    evaluation copied it in): rooted under the same link, False when the
+    store no longer holds it."""
+    link = memo_root(path)
+    try:
+        if str(link.readlink()) == out and Path(out).exists():
+            return True
+    except OSError:
+        pass
+    if not Path(out).exists():
+        return False
+    link.parent.mkdir(exist_ok=True)
+    try:
+        p = run(["nix-store", "--add-root", str(link), "--indirect", "-r", out], check=False, timeout=ROOT_TIMEOUT)
+    except FileNotFoundError:
+        die(strings.MEMO_NO_NIX_INSTANTIATE)
+    if p.returncode != 0:
+        with contextlib.suppress(OSError):
+            link.unlink()
+        return False
+    return True
 
 
 def root_drv(path: Path, drv: str, kit: bool = False) -> bool:
@@ -227,7 +255,7 @@ def memo_prune(d: Path) -> None:
             continue
         ent = memo_read(path)
         try:
-            if ent is None or not Path(ent.drv).exists() or (ent.kit_drv and not Path(ent.kit_drv).exists()):
+            if ent is None or not Path(ent.drv or ent.out).exists() or (ent.kit_drv and not Path(ent.kit_drv).exists()):
                 path.unlink()
                 memo_root(path).unlink(missing_ok=True)
                 memo_root(path, kit=True).unlink(missing_ok=True)
@@ -546,11 +574,21 @@ def kit_inputs(pol: SwitchPolicy) -> tuple[object, ...]:
     return (pol.deadline, pol.has("internet"), pol.statements("target_shell")) if pol.confirmed else ()
 
 
+def switch_inputs(c: Config, target: str) -> tuple[object, ...]:
+    """What of nixconvoy.toml `target`'s switch is made from: its policy's
+    kit_inputs, and a custom-switch target's flake output and statement."""
+    t = c.target(target)
+    return (*kit_inputs(c.switch_policy(target)), t.flake_output, t.switch)
+
+
 def kit_part(wt: str, target: str) -> str:
     """The switch kit's share of `target`'s key: the kit sources this
     build carries and the target's policy (the union's nixconvoy.toml), as
     the same eval makes the kit; "kit none" for a target switched plainly."""
-    pol = union_config(wt).switch_policy(target)
+    c = union_config(wt)
+    pol = c.switch_policy(target)
+    if c.custom_switch(target) is not None:
+        return f"output {c.target(target).flake_output}"
     if not pol.confirmed:
         return "kit none"
     checks = hashlib.sha256("\0".join((SHELL_PRELUDE, *pol.statements("target_shell"))).encode()).hexdigest()
@@ -581,9 +619,9 @@ def target_eval_key(wt: str, union: str, target: str) -> str:
 
 
 def policy_moved(targets: list[str], base: str, tip: str) -> set[str]:
-    """The targets whose kit inputs (kit_inputs of their switch policy)
-    differ between nixconvoy.toml at `base` and at `tip`; every target
-    when either file cannot be read as one."""
+    """The targets whose switch_inputs differ between nixconvoy.toml at
+    `base` and at `tip`; every target when either file cannot be read as
+    one."""
     def policies(ref: str) -> dict[str, tuple[object, ...]] | None:
         p = run(["git", "show", f"{ref}:{CONFIG_FILE}"], check=False)
         if p.returncode != 0:
@@ -592,7 +630,7 @@ def policy_moved(targets: list[str], base: str, tip: str) -> set[str]:
             c = parse(p.stdout)
         except ConfigError:
             return None
-        return {h: kit_inputs(c.switch_policy(h)) for h in targets}
+        return {h: switch_inputs(c, h) for h in targets}
     a, b = policies(base), policies(tip)
     if a is None or b is None:
         return set(targets)
@@ -725,6 +763,10 @@ def eval_expr(target: str, parallel: bool, pol: SwitchPolicy) -> str:
             "builtins.parallel (containers ++ [ top.outPath ]) policy")
 
 
+# The --apply over a custom-switch target's flake output, eval_expr's attrset of it.
+OUTPUT_EXPR = 'o: { out = "${o}"; drv = o.drvPath or ""; kit = ""; kit_drv = ""; }'
+
+
 @functools.cache
 def parallel_eval_known() -> bool:
     """Whether the nix here has the parallel-eval feature (Determinate Nix):
@@ -776,8 +818,13 @@ def eval_toplevels(wt: str, union: str, targets: list[str],
         """The target's Top, written and rooted, or the failure text."""
         par = (["--eval-cores", str(min(8, os.cpu_count() or 1)),
                 "--extra-experimental-features", "parallel-eval"] if parallel else [])
-        p = run(["nix", "eval", "--json", *par, f"{flake}#nixosConfigurations",
-                 "--apply", eval_expr(h, parallel, union_config(wt).switch_policy(h))], check=False)
+        output = union_config(wt).target(h).flake_output
+        if output:
+            # Interpolated, a path output is copied into this store.
+            p = run(["nix", "eval", "--json", f"{flake}#{output}", "--apply", OUTPUT_EXPR], check=False)
+        else:
+            p = run(["nix", "eval", "--json", *par, f"{flake}#nixosConfigurations",
+                     "--apply", eval_expr(h, parallel, union_config(wt).switch_policy(h))], check=False)
         if p.returncode != 0:
             return strings.MEMO_EVAL_FAILED(target=h, stderr=p.stderr.strip())
         ent = memo_entry(load_json(p.stdout))

@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import proc, strings, targets, term
 from .checkout import current_branch
-from .config import cfg, controller_shell, main_ref, remote_ref, shell_script
+from .config import CustomSwitch, cfg, controller_shell, main_ref, remote_ref, shell_script
 from .guard import drive
 from .proc import Fail, out, rev, run, stream
 from .targets import PROBE_TIMEOUT, provenance_digest, ssh_opts
@@ -142,9 +142,45 @@ def switch_guard_script(expected: str, toplevel: str, digest: str) -> str:
     )
 
 
+def custom_guard_script(target: str, expected: str, toplevel: str, digest: str) -> str:
+    """switch_guard_script for a custom-switch target, over its
+    targets.state_dir: the same lines said and read, as the ssh user, the
+    lock the target's own and taken through flock or, where there is none
+    (macOS), lockf - either runs the guard as its command, and exits 75
+    when the lock stays held."""
+    f = '"$1"/provenance.json'
+    body = (
+        f'cur=$(readlink "$1"/current 2>/dev/null || echo {targets.UNSWITCHED}); '
+        f'[ "$cur" = "{expected}" ] || {{ echo "MOVED $cur"; exit 1; }}; '
+        f"prov=$(cat {f} 2>/dev/null | {{ sha256sum 2>/dev/null || shasum -a 256; }}); "
+        f'[ "${{prov%% *}}" = "{digest}" ] || '
+        f'{{ echo "MOVED $cur"{shlex.quote(strings.SWITCH_PROVENANCE_REWRITTEN)}; exit 1; }}; '
+        "echo LOCKED; IFS= read -r rec || exit 0; claimed=; "
+        'if [ -z "$rec" ]; then echo SKIPPED; '
+        f"elif {{ cp -p {f} {f}.prev 2>/dev/null || rm -f {f}.prev; }} && "
+        f"printf '%s\\n' \"$rec\" >{f}.tmp && mv -f {f}.tmp {f}; then echo WROTE; claimed=1; "
+        "else echo UNWRITTEN; fi; "
+        "read -r _ || true; "
+        '[ -n "$claimed" ] || exit 0; '
+        f'[ "$(readlink "$1"/current 2>/dev/null)" = "{toplevel}" ] || '
+        f"if [ -e {f}.prev ]; then mv -f {f}.prev {f}; else rm -f {f}; fi"
+    )
+    guard = f'"$d/lock" sh -c {shlex.quote(body)} guard "$d" || rc=$?'
+    return (
+        f'd={targets.state_dir(target)}; mkdir -p "$d" || exit 1; rc=0; '
+        f"if command -v flock >/dev/null 2>&1; then flock -w 900 -E 75 {guard}; "
+        f"elif command -v lockf >/dev/null 2>&1; then lockf -k -t 900 {guard}; "
+        f"else echo {shlex.quote(strings.SWITCH_NO_LOCK_TOOL)}; exit 1; fi; "
+        '[ "$rc" != 75 ] || echo TIMEOUT; exit "$rc"'
+    )
+
+
 def switch_guard_cmd(target: str, expected: str, toplevel: str, digest: str) -> list[str]:
-    """switch_guard_script on `target`, over the deploy's master connection."""
-    return ["ssh", *ssh_opts(), targets.ssh_address(target), switch_guard_script(expected, toplevel, digest)]
+    """switch_guard_script (a custom-switch target's: custom_guard_script)
+    on `target`, over the deploy's master connection."""
+    script = (custom_guard_script(target, expected, toplevel, digest) if cfg().custom_switch(target) is not None
+              else switch_guard_script(expected, toplevel, digest))
+    return ["ssh", *ssh_opts(), targets.ssh_address(target), script]
 
 
 def parse_checks(statements: tuple[str, ...]) -> str | None:
@@ -164,8 +200,10 @@ def parse_checks(statements: tuple[str, ...]) -> str | None:
 
 
 def check_env(target: str, toplevel: str, previous: str) -> dict[str, str]:
-    """What every shell check of a switch sees (config.Check)."""
-    return {"NIXCONVOY_TARGET": target, "NIXCONVOY_TOPLEVEL": toplevel, "NIXCONVOY_PREVIOUS": previous}
+    """What every shell check of a switch sees (config.Check), and a
+    custom-switch target's statement: no previous before its first switch."""
+    return {"NIXCONVOY_TARGET": target, "NIXCONVOY_TOPLEVEL": toplevel,
+            "NIXCONVOY_PREVIOUS": "" if previous == targets.UNSWITCHED else previous}
 
 
 def run_checks(statements: tuple[str, ...], timeout: float | None, env: dict[str, str] | None = None,
@@ -208,10 +246,12 @@ def run_checks(statements: tuple[str, ...], timeout: float | None, env: dict[str
 
 def switch(target: str, expected: str, toplevel: str, kit: str, nixconvoy_switch: str,
            quiet: bool = False, provenance: str = "", digest: str = "",
-           controller_checks: tuple[str, ...] = ()) -> None:
+           controller_checks: tuple[str, ...] = (), custom: CustomSwitch | None = None) -> None:
     """Switch `target` to `toplevel` as nixconvoy-switch decides, confirmed
     through `kit`'s helper (nix/kit.nix, already copied) or plainly when
-    `kit` is "".  `quiet`
+    `kit` is "" - with `custom` (a custom-switch target's, always plain) by
+    its statement over ssh in place of the profile and the activation,
+    `toplevel` recorded as running once it exits 0.  `quiet`
     (several switches at once) prints the activation output afterwards,
     prefixed with the target; on a terminal the switch is a step
     (term.step), its row's label what the core says it is at, its output
@@ -266,12 +306,21 @@ def switch(target: str, expected: str, toplevel: str, kit: str, nixconvoy_switch
                     except OSError:
                         claimed = ""
                     if provenance and claimed != "WROTE":
-                        print(strings.SWITCH_UNCLAIMED(target=target, file=targets.PROVENANCE_FILE),
-                              file=sys.stderr)
+                        where = (targets.PROVENANCE_FILE if custom is None
+                                 else f"~/.local/state/nixconvoy/{target}/provenance.json")
+                        print(strings.SWITCH_UNCLAIMED(target=target, file=where), file=sys.stderr)
                     return Guard(Locked())
                 if line.startswith("MOVED"):
                     raise SwitchedMeanwhile(target, line.endswith(strings.SWITCH_PROVENANCE_REWRITTEN))
                 return Guard(Failed(line))
+            case ProbeHelper() if custom is not None:
+                return Code(1)
+            case SetProfile() if custom is not None:
+                return Code(0)
+            case Activate() if custom is not None:
+                return Code(stream(targets.custom_cmd(target, toplevel, expected, custom.statement(),
+                                                      then=targets.root_script(target, "current", toplevel)),
+                                   held_as=held))
             case ProbeHelper():
                 # The kit (copied with the toplevel) rooted for it before
                 # the helper runs: a failure is the core's to end (Code 2).

@@ -26,7 +26,6 @@ Overall, nixconvoy is well-suited to NixOS fleets managed primarily by a single 
 	- Linux or WSL.
 	- Must accept public-key ssh connections from control machine (passwordless).
 - Target machines:
-	- NixOS only.
 	- Must have the same CPU architecture as the builder.
 	- Must accept public-key ssh from control and build machines, as a Nix `trusted-user` with passwordless sudo
 
@@ -389,6 +388,30 @@ In your main NixOS config repo, create a gitlink for it using `git submodule add
 Then, when you're ready to make a change to it, open a nixconvoy worktree using `nixconvoy open`, then populate the subdirectory using `nixconvoy open --submodule`.  All the other features of nixconvoy compose nicely with submodules.  You can stage a change inside one and run `nixconvoy deploy` from the worktree root as usual.
 </details>
 
+<details>
+<summary><b>Custom-switch targets (machines that aren't NixOS)</b></summary>
+<br>
+
+A target does not have to be a NixOS system.  Configure a custom-switch target as follows:
+
+```toml
+[targets.macbook]
+flake_output = "dotfiles.macbook"
+switch = { shell = '"$NIXCONVOY_TOPLEVEL/bootstrap.sh"', dry_activate_args = "--dry-run" }
+```
+
+What differs from a NixOS target:
+
+- `flake_output` is any flake attribute that evaluates to a store path, and `shell` the statement that makes that store path current on the machine.
+- The machine needs Nix, on the `PATH` of a non-interactive ssh session.  The ssh user does not have to be a Nix `trusted-user`.  A `flake_output` that is a path (`./dotfiles`, a `builtins.path`, a `lib.fileset.toSource`) is copied to the machine as it is.  One that is a derivation is built on the machine itself, so it has to be buildable there.
+- `shell` is a single statement, run over ssh as the ssh user (not as root).  It can use `$NIXCONVOY_TOPLEVEL` (the store path), `$NIXCONVOY_PREVIOUS` (the one it replaces, empty the first time) and `$NIXCONVOY_TARGET`.
+- The shell script has to be idempotent.
+- There is no automatic rollback, so post-switch checks do not apply (a `checks.post_switch` on such a target is a config error).  If you want a health check, end `shell` with it.
+- `--dry-activate` runs the same statement with `dry_activate_args` appended to its end.  Both keys are required: for a statement with no dry mode, write `dry_activate_args = false`.
+
+If other targets shouldn't be re-evaluated whenever the files behind `flake_output` change, define the output in a file of the target's own directory (`<targets_dir>/<name>/`, or its `dir`), rather than in `flake.nix` itself.
+</details>
+
 # Configuration
 
 ## Example nixconvoy.toml
@@ -466,6 +489,10 @@ ssh_address = "bluquark@windows.home.bluquark.net"
 tags = ["vps"]
 [targets.hetzner2]
 tags = ["vps"]
+
+[targets.macbook]
+flake_output = "dotfiles.macbook"
+switch = { shell = '"$NIXCONVOY_TOPLEVEL/bootstrap.sh"', dry_activate_args = "--dry-run" }
 ```
 ## AGENTS.md
 
@@ -586,6 +613,8 @@ Also, there are two special cases: a change touching only documentation skips ev
 - `/var/lib/nixconvoy/post-switch-checks/`: one symlink per NixOS generation nixconvoy switched to, each pointing at a store path containing the auto-rollback executable, its settings, and your `post_switch` `target_shell` checks.  The symlinks are Nix GC roots, so a garbage collection can't delete the rollback executable out from under a switch in progress.  (Not created if `post_switch = false`.)
 - `/run/nixconvoy/switch/`: an in-progress switch's record, including which generation to roll back to.
 - `/tmp/nixconvoy-deploy.lock`: a lock a deploy holds while it switches this machine, so that a second deploy to the same machine waits for the first to finish.
+
+A custom-switch target keeps its own under the ssh user's home instead, in `~/.local/state/nixconvoy/<target>/`: `current` and `staged` (symlinks to the store path it was last switched to and the one last copied there, each a Nix GC root), `provenance.json` and `lock`.
 </details>
 
 ## Codebase
@@ -598,9 +627,10 @@ The code was written via coding agent, mostly Fable.  This documentation was wri
 
 There are some capabilities that other NixOS deployment tools have but nixconvoy doesn't:
 
-* Nixconvoy deploys whole, flake-based NixOS system configurations only (i.e. no nix-darwin, standalone home-manager, or per-user/per-service profiles).
+* No per-user/per-service profiles.
+* Limited support for nix-darwin & home-manager (only supported via nixconvoy's support for arbitrary shell scripts, which means no automatic rollback)
 * Nixconvoy does not support boot or test goals (i.e. all nixconvoy deploys switch the target to the new generation without delay).
-* The build machine must be Linux, with the same CPU architecture as every target.
+* The build machine must be Linux, with the same CPU architecture as every NixOS target.
 * No support for ssh or sudo password prompts.
 * No offline deploys --- every deploy requires the Git origin to be reachable.
 
