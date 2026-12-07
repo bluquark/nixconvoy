@@ -3356,6 +3356,34 @@ def submodule_cases(d: Path) -> None:
         assert sh(ax8, "rev-parse", "HEAD") == lb and sh(ax7, "rev-parse", "HEAD") == ln
         assert dep_ref(f"refs/heads/{wb8}") == lb and dep_ref(f"refs/heads/{wb7}") == ln
         assert sh(ax, "rev-parse", "HEAD") == new_main
+        # A landing of the deployed commit's very tree is dated as that
+        # commit, the pin's date standing, a landing tried again too; where
+        # main, or a tip the branch left behind, is another tree dated as
+        # late, it is dated now.
+        os.chdir(co7)
+        sh(co7, "reset", "--quiet", "--keep", tips[co7])  # as main's commit pins
+        put(ax7, "tool7.py", "n2\n")
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": "2090-01-01T00:00:00Z"}):
+            submodule.sync(wb7, "dep: n2")
+            sh(co7, "commit", "--quiet", "-m", "dep: n2")
+        n2 = sh(ax7, "rev-parse", "HEAD")
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": "2095-01-01T00:00:00Z"}):
+            newer_main = sh(ax7, "commit-tree", f"{ln}^{{tree}}", "-p", ln, "-m", "main, past the deployed commit")
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": "2099-01-01T00:00:00Z"}):
+            kept = submodule.prepare_one(dep(co7), wb7, "n2 landed").landed
+            again = submodule.prepare_one(dep(co7), wb7, "n2 landed, tried again").landed
+            redated = submodule.prepare_one(dep(co7), wb7, "n2 landed", newer_main).landed
+            sh(ax7, "push", "--quiet", "origin", f"{newer_main}:{submodule.PAST_REFS}/{wb7}/{newer_main}")
+            past = submodule.prepare_one(dep(co7), wb7, "n2 landed").landed
+        stamps = [int(sh(dep7, "show", "-s", "--format=%ct", rev)) for rev in (n2, kept, again, newer_main, redated, past)]
+        assert sh(dep7, "rev-parse", f"{kept}^{{tree}}") == sh(dep7, "rev-parse", f"{n2}^{{tree}}") and again != kept
+        assert stamps[0] == stamps[1] == stamps[2] < stamps[3] < stamps[4] == stamps[5], stamps
+        # A past ref the default branch is not yet dated past outlives a landing's prune.
+        submodule.prune_past_refs(dep(co7))
+        assert dep_ref(f"{submodule.PAST_REFS}/{wb7}/{newer_main}") == newer_main
+        sh(ax7, "push", "--quiet", "origin", f":refs/heads/{wb7}", *(
+            f":{r}" for r in sh(dep_seed, "ls-remote", str(dep_origin), f"{submodule.PAST_REFS}/{wb7}/*").split()[1::2]))
+        os.chdir(co)
         # A dry activation leaves the submodule where it is; the deploy's
         # own submodule step brings it along.
         sh(ax, "reset", "--quiet", "--hard", dep_main)

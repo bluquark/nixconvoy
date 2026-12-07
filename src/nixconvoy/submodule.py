@@ -306,6 +306,22 @@ def commit_time(repo: Path, sha: str) -> int:
     return int(out(["git", "show", "-s", "--format=%ct", f"{sha}^{{commit}}", "--"], cwd=str(repo)))
 
 
+def tree_of(repo: Path, sha: str) -> str:
+    return out(["git", "rev-parse", f"{sha}^{{tree}}"], cwd=str(repo))
+
+
+def later_tree(repo: Path, tree: str, since: int) -> bool:
+    """Whether a ref of the origin's, as fetched, holds a commit of another
+    tree than `tree` dated `since` or later: a branch's tip, one it left
+    behind (PAST_REFS: an undeploy's, a reset's) or a union (UNION_REFS).
+    The past refs gone were dated no later than the default branch
+    (prune_past_refs)."""
+    held = out(["git", "for-each-ref", "--format=%(committerdate:unix) %(tree)",
+                "refs/remotes/origin/", f"{PAST_REFS}/", f"{UNION_REFS}/"], cwd=str(repo))
+    commits = (ln.split() for ln in held.splitlines())  # a ref of no commit: nothing but the space
+    return any(int(c[0]) >= since and c[1] != tree for c in commits if len(c) == 2)
+
+
 def nar_hash(name: str, repo: Path, sha: str) -> str:
     """The NAR hash of the tree of `sha` with its submodules, as nix
     inlines it into the flake's source: `nix flake prefetch` of the
@@ -503,10 +519,14 @@ def pinned_revs(sub: Sub) -> set[str]:
 
 def prune_past_refs(sub: Sub) -> None:
     """The past refs nothing pins any more deleted, on the origin and here
-    (a failure is a warning)."""
+    (a failure is a warning), once the default branch is dated as late as
+    they are: until then they tell a landing of a tree that was deployed
+    since its own (later_tree)."""
     wanted = pinned_revs(sub)
-    stale = [r for r in out(["git", "for-each-ref", "--format=%(refname)", f"{PAST_REFS}/"], cwd=str(sub.repo)).split()
-             if r.rsplit("/", 1)[1] not in wanted]
+    main_at = commit_time(sub.repo, f"refs/remotes/origin/{default_branch(sub.repo)}")
+    held = out(["git", "for-each-ref", "--format=%(refname) %(committerdate:unix)", f"{PAST_REFS}/"], cwd=str(sub.repo))
+    stale = [r[0] for r in (ln.split() for ln in held.splitlines())
+             if r[0].rsplit("/", 1)[1] not in wanted and (len(r) < 2 or int(r[1]) <= main_at)]
     if not stale:
         return
     p = git_remote("push", "origin", *(f":{r}" for r in stale), cwd=str(sub.repo), check=False)
@@ -1298,7 +1318,17 @@ def prepare_one(sub: Sub, wb: str, fallback_msg: str, base: str | None = None) -
         if tree == out(["git", "rev-parse", f"{main}^{{tree}}"], cwd=str(sub.dir)):
             landed = main
         else:
-            landed = pending = out(["git", "commit-tree", tree, "-p", main, "-m", msg], cwd=str(sub.dir))
+            # The deployed commit's tree landing as it is: dated as that
+            # commit, so the pin (its date and the tree's hash) and whatever
+            # a deploy built from it stand.  Dated now where another tree
+            # is dated as late: main's, or one a deploy may have pinned
+            # since (later_tree), which a pin's date has to pass.
+            dated = None
+            deployed_at = commit_time(sub.repo, head)
+            if tree == tree_of(sub.repo, head) and deployed_at > commit_time(sub.repo, main) \
+                    and not later_tree(sub.repo, tree, deployed_at):
+                dated = {"GIT_COMMITTER_DATE": f"{deployed_at} +0000"}
+            landed = pending = out(["git", "commit-tree", tree, "-p", main, "-m", msg], cwd=str(sub.dir), env=dated)
             p = git_remote("push", "origin", f"{landed}:{PAST_REFS}/{wb}/{landed}",
                            cwd=str(sub.dir), check=False)
             if p.returncode != 0:
