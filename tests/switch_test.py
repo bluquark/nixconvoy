@@ -2205,7 +2205,7 @@ def git_cases(d: Path) -> None:
         sh(co, "branch", "-D", own)
         sh(co, "fetch", "--quiet", "--prune")
         # ...or at a tip since landed (its tree less COMMIT_MSG.md is
-        # main's)...
+        # main's), the reflog that held it gone...
         sh(seed, "switch", "--quiet", "work/other/1")
         sh(seed, "rebase", "--quiet", "origin/main")
         put(seed, "o.txt", "other, more\n", "more")
@@ -2217,7 +2217,19 @@ def git_cases(d: Path) -> None:
         landed = sh(seed, "commit-tree", "HEAD^{tree}", "-p", "origin/main", "-m", "squashed")
         sh(seed, "push", "--quiet", "--force", "origin", f"{landed}:main", f"{landed}:work/other/1")
         sh(co, "fetch", "--quiet")
+        sh(co, "reflog", "expire", "--expire=all", "refs/remotes/origin/work/other/1")
         sh(rv, "checkout", "--quiet", "--detach", more)
+        assert left_alone(got := checkout.update_checkout(rv)), got
+        # ...or at one its branch left behind unlanded (an undeploy, a
+        # rebase), which the remote-tracking ref's reflog holds...
+        sh(seed, "reset", "--quiet", "--hard", more)
+        put(seed, "o.txt", "other, undone\n", "to be undone")
+        undone = sh(seed, "rev-parse", "HEAD")
+        sh(seed, "push", "--quiet", "--force", "origin", "work/other/1")
+        sh(co, "fetch", "--quiet")
+        sh(seed, "push", "--quiet", "--force", "origin", f"{landed}:work/other/1")
+        sh(co, "fetch", "--quiet")
+        sh(rv, "checkout", "--quiet", "--detach", undone)
         assert left_alone(got := checkout.update_checkout(rv)), got
         # ...but a commit of its own strands.
         put(rv, "r.txt", "review\n", "by hand")

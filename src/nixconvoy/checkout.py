@@ -1542,15 +1542,28 @@ def tree_less_msg(ref: str, cwd: str | None = None) -> str:
 
 def on_origin(cwd: str | None = None, names: RepoNames | None = None) -> bool:
     """Whether HEAD holds nothing of its own beyond origin: it is an
-    ancestor of origin/main or of origin's tip of a listed work branch, or
-    its tree less MSG_FILE is that of an origin/main commit past their
-    merge base (a review checkout of a tip since landed).  `names`: the
-    repository's, a submodule's own where the core runs there."""
+    ancestor of a tip origin/main or a listed work branch has or, by its
+    remote-tracking ref's reflog, has had here (a review checkout of a
+    tip since undeployed or rebased), or its tree less MSG_FILE is that
+    of an origin/main commit past their merge base (one of a tip since
+    landed, whatever the reflogs still hold).  `names`: the repository's,
+    a submodule's own where the core runs there."""
     names = names or cfg().names
-    tips = set(listed_tips(cwd, names).values())
-    # Excluded as ^sha lines: --not does not reach revisions read from stdin.
-    if not out(["git", "rev-list", "-n", "1", "HEAD", "--stdin"], cwd=cwd,
-               input="".join(f"^{c}\n" for c in sorted(tips))):
+    listed_now = listed_tips(cwd, names)
+
+    def beyond(tips: set[str]) -> bool:
+        # Excluded as ^sha lines: --not does not reach revisions read from
+        # stdin.  A gc may prune a reflog entry's commit after it is read.
+        return bool(out(["git", "rev-list", "--ignore-missing", "-n", "1", "HEAD", "--stdin"], cwd=cwd,
+                        input="".join(f"^{c}\n" for c in sorted(tips))))
+
+    tips = set(listed_now.values())
+    if not beyond(tips):
+        return True
+    # No ref named, `git log -g` would walk HEAD's own reflog.
+    had = set(run(["git", "log", "-g", "--format=%H", *map(names.remote_ref, listed_now)], cwd=cwd,
+                  check=False).stdout.split()) if listed_now else set()
+    if had - tips and not beyond(had | tips):
         return True
     main = names.main_ref
     base = run(["git", "merge-base", "HEAD", main], cwd=cwd, check=False).stdout.strip()

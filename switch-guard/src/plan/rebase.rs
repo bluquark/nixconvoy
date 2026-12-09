@@ -1,8 +1,9 @@
 //! How nixconvoy brings a checkout onto origin/main and onto its work
 //! branch.  A detached HEAD (made by hand) is moved along when it is
-//! behind origin/main; one at commits already on origin - a review
+//! behind origin/main; one at commits origin has or has had - a review
 //! subagent's checkout of a work branch's tip, which stays where the
-//! review reads it - is left alone; one carrying commits of its own is
+//! review reads it, the tip undeployed, rebased or landed meanwhile or
+//! not - is left alone; one carrying commits of its own is
 //! refused, since switching to the work branch would strand them.
 //!
 //! The same routine (`onto`) brings a submodule worktree onto its repository's

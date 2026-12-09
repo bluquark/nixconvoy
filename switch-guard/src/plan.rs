@@ -174,9 +174,11 @@ pub enum Query {
     /// Whether HEAD is already on origin: an ancestor of origin/main or of
     /// origin's tip of a listed work branch -> Flag.
     Pushed,
-    /// Whether HEAD holds nothing of its own beyond origin: Pushed, or its
-    /// tree less MSG_FILE an origin/main commit's past their merge base (a
-    /// review checkout of a tip since landed) -> Flag.
+    /// Whether HEAD holds nothing of its own beyond origin: Pushed, an
+    /// ancestor of a tip main's or a listed work branch's remote-tracking
+    /// ref has held (a review checkout of a tip since undeployed or rebased), or
+    /// its tree less MSG_FILE an origin/main commit's past their merge
+    /// base (one of a tip since landed) -> Flag.
     OnOrigin,
     /// The branch's configured upstream, "<remote>\t<merge ref>" -> Text
     /// (None: not both set).
