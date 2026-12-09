@@ -3554,6 +3554,57 @@ def submodule_cases(d: Path) -> None:
         assert sh(co5, "rev-parse", "HEAD") == main5 and pinned(co5) == landed5 and not on_file.exists()
         assert not sh(co5, "status", "--porcelain") and sh(origin, "rev-parse", wb5) == main5
         assert json.loads((co5 / pin_file).read_text())["narHash"] == f"nar:{landed5}"
+        # A pin moved under the main checkout's working tree (a plain `git
+        # pull`) is no change of the checkout's: the stale gitlink stays
+        # out of a catch-up, which origin's later pin would else stop, and
+        # a deploy's rebase leaves the tree at the pin it moved.  A pin
+        # the main checkout staged is its own, and named as such.
+        sh(seed, "fetch", "--quiet")
+
+        def pulled() -> str:
+            sh(seed, "reset", "--quiet", "--hard", f"{main5}~1")
+            sh(main_wt, "checkout", "--quiet", "-B", "main", v1)
+            assert sh(seed, "status", "--porcelain") == f"M {path}"
+            return sh(seed, "rev-parse", f"HEAD:{path}")
+
+        before5 = pulled()
+        assert len({v1, before5, landed5}) == 3
+        submodule.FETCHED.clear()
+        good, status = checkout.update_checkout(seed)
+        assert good and sh(seed, "rev-parse", "HEAD") == main5, status
+        assert sh(main_wt, "rev-parse", "HEAD") == v1 and sh(seed, "status", "--porcelain") == f"M {path}"
+        pulled()
+        sh(seed, "add", path)
+        good, status = checkout.update_checkout(seed)
+        assert not good and "is the main checkout" in status and "open --submodule" not in status, status
+        assert sh(seed, "rev-parse", "HEAD") == sh(seed, "rev-parse", f"{main5}~1") and sh(seed, "diff", "--cached", "--name-only") == path
+        pulled()
+        os.chdir(seed)
+        with contextlib.redirect_stdout(io.StringIO()):
+            checkout.ensure_rebased()
+        assert sh(seed, "rev-parse", "HEAD") == main5 and sh(main_wt, "rev-parse", "HEAD") == landed5
+        assert not (dirty := sh(seed, "status", "--porcelain")), dirty
+        # An agent checkout's worktree at a commit its checkout does not
+        # pin, with an edit, while main pins the submodule elsewhere: the
+        # checkout's rebase leaves the gitlink out, where the edit would
+        # stop the submodule's own, and the worktree follows in the catch-up.
+        put(ax5, "own.txt", "o\n", "a commit no deploy pinned")
+        (ax5 / "tool5.py").write_text("edited\n")
+        assert sh(co5, "status", "--porcelain") == f"M {path}"
+        sh(dep_seed, "fetch", "--quiet")
+        sh(dep_seed, "reset", "--quiet", "--hard", "origin/main")
+        put(dep_seed, "seven.txt", "7\n", "upstream seven")
+        sh(dep_seed, "push", "--quiet", "origin", "HEAD:main")
+        seven = sh(dep_seed, "rev-parse", "HEAD")
+        sh(seed, "update-index", "--cacheinfo", f"160000,{seven},{path}")
+        sh(seed, "commit", "--quiet", "-m", "pinned on seven")
+        sh(seed, "push", "--quiet", "origin", "HEAD:main")
+        submodule.FETCHED.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            good, status = checkout.update_checkout(co5)
+        assert good and proc.is_ancestor(sh(seed, "rev-parse", "HEAD"), "HEAD", cwd=str(co5)), status
+        assert proc.is_ancestor(seven, "HEAD", cwd=str(ax5)) and submodule.branch_at(ax5) == wb5
+        assert (ax5 / "tool5.py").read_text() == "edited\n" and (ax5 / "own.txt").exists()
         os.chdir(co)
     say("submodules: ok")
 

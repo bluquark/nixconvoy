@@ -50,6 +50,7 @@ from typing import Any, NamedTuple
 
 from . import proc, strings, term
 from .checkout import (
+    GITLINK,
     MACHINE_ENV,
     PENDING_REFS,
     TMP_PREFIX,
@@ -90,7 +91,6 @@ REFSPECS = ("+refs/heads/*:refs/remotes/origin/*", f"+{PAST_REFS}/*:{PAST_REFS}/
 # it: a hook can then tell an agent's commit on its default branch (in the
 # repository's own checkout) from work in a planted worktree.
 MARKER = "submodule"
-GITLINK = "160000"
 
 
 class Sub(NamedTuple):
@@ -465,6 +465,8 @@ class Pending(NamedTuple):
 # Per run, by git dir: the submodule repositories fetched, the fetches
 # under way beside the deploy's own (prefetch), and the rebased submodules.
 FETCHED: set[Path] = set()
+# Per run: the working trees settle_repos tried to bring to a pin, by both.
+SETTLED: set[tuple[Path, str]] = set()
 PREFETCH: dict[Path, Future[bool]] = {}
 PENDING: dict[tuple[str, str], Pending] = {}
 
@@ -774,6 +776,8 @@ def rebase_sub(sub: Sub, wb: str, mine: str, wt: Path, checkout: Path) -> tuple[
     """solve_rebase for one submodule: its worktree under `checkout` on
     `wb` rebased onto the default branch as fetched (the push pending),
     as recorded in PENDING - or None and why it cannot be, with what to do."""
+    if is_main(checkout):
+        return None, strings.SUBMODULE_REBASE_MAIN_CHECKOUT(checkout=checkout, path=sub.path, pin_file=sub.pin_file)
     found = [s for s in present(checkout) if s.name == sub.name]
     if not found or branch_at(found[0].dir) != wb:
         return None, strings.SUBMODULE_REBASE_NO_WORKTREE(wb=wb, checkout=checkout, name=sub.name)
@@ -1059,22 +1063,42 @@ def catch_up_repos() -> bool:
         prefetch_all([sub for sub, _main in held], pool)
     good = True
     for sub, main in held:
-        try:
-            problem = catch_up_repo(sub, main)
-        except Fail:
-            problem = strings.SUBMODULE_REPO_FAILED_ABOVE(repo=sub.dir, name=sub.name)
-        if problem is not None:
-            print(problem, file=sys.stderr)
-            good = False
+        good &= repo_caught_up(sub, main)
     return good
+
+
+def repo_caught_up(sub: Sub, main: Path) -> bool:
+    """catch_up_repo, its problem said: whether there was none."""
+    try:
+        problem = catch_up_repo(sub, main)
+    except Fail:
+        problem = strings.SUBMODULE_REPO_FAILED_ABOVE(repo=sub.dir, name=sub.name)
+    if problem is not None:
+        print(problem, file=sys.stderr)
+    return problem is None
+
+
+def settle_repos(main: Path) -> None:
+    """After a deploy's rebase of the main checkout `main` (the primary
+    worktree: a linked one on no branch is an agent checkout): each
+    working tree of a submodule that is off the rev the checkout pins
+    brought there (catch_up_repo), as the sweep after a landing or a pull
+    does for all (catch_up_repos).  A tree at its pin costs no fetch; one
+    that could not be brought to it is tried, and said, once a run."""
+    if primary(main) != main.resolve():
+        return
+    for sub in planted(main):
+        pinned = pin_at("HEAD", sub.path, main)
+        if pinned is not None and rev_in(sub.dir, "HEAD") != pinned and (sub.dir, pinned) not in SETTLED:
+            SETTLED.add((sub.dir, pinned))
+            repo_caught_up(sub, main)
 
 
 def catch_up_repo(sub: Sub, main: Path) -> str | None:
     """The main checkout's working tree of the submodule (worked in by
     nobody) brought onto the default branch at the rev the checkout pins
-    - so the gitlink there stays clean (a dirty one would ride the
-    checkout's next catch-up as a tmp commit, to conflict with a moved
-    pin), and an evaluation of that tree reads the pinned rev - or at
+    - so the gitlink there stays clean and an evaluation of that tree
+    reads the pinned rev - or at
     the branch's tip as fetched when the pin is unknown here; its edits
     ride along (`checkout -B`, refused where they would be overwritten).
     One on another branch or holding commits of its own is left alone

@@ -127,7 +127,8 @@ pub enum Query {
     Commit {
         msg: String,
     },
-    /// Stage everything, untracked files included -> Ran.
+    /// Stage everything, untracked files included, but a gitlink off its
+    /// submodule's HEAD -> Ran.
     AddAll,
     /// Move HEAD to HEAD~1, keeping the index (soft) or not (mixed) -> Ran.
     Pop {

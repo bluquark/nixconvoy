@@ -646,6 +646,8 @@ SUBMODULE_REBASE_WHY = M("{upstream} and {wb} both moved submodule {name}'s pin 
 SUBMODULE_REBASE_PIN_FILE_ALONE = M("{file} conflicts with no gitlink to rewrite it from: resolve the rebase by hand")
 SUBMODULE_REBASE_PIN_DELETED = M("one side deleted the pin: resolve the rebase by hand (`git rebase {upstream}` there)")
 SUBMODULE_REBASE_THEN_PULL = M("{problem}; then `{TOOL} pull`")
+SUBMODULE_REBASE_MAIN_CHECKOUT = M("{checkout} is the main checkout, where no submodule is worked on: undo its own move "
+                                   "of the pin (one staged: `git restore --staged {path} {pin_file}`; one committed: by hand)")
 SUBMODULE_REBASE_NO_WORKTREE = M("no worktree of it on {wb} is under {checkout} to rebase: "
                                  "`{TOOL} open --submodule {name}` there")
 SUBMODULE_REBASE_EDITS = M("its worktree ({dir}) has edits, which that rebase cannot keep: stash or commit them")

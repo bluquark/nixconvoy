@@ -13,7 +13,9 @@
 //! The checked-out branch is rebased with its staged and unstaged/untracked
 //! changes riding along as two tmp commits, so they get the same merge
 //! machinery (mergiraf) as real commits; two resets then restore the exact
-//! split.  That rebase keeps commits that become empty: a tmp commit
+//! split.  A gitlink off its submodule's HEAD stays out of them: that HEAD
+//! is there whatever the resets do, so carrying it would gain nothing and
+//! stop the rebase where upstream moved the pin.  That rebase keeps commits that become empty: a tmp commit
 //! already in main must not be dropped, or the resets would pop the wrong
 //! commits.  A rebase that isn't clean is aborted and the split restored,
 //! the checkout left exactly as found.  A run that dies between the rebase

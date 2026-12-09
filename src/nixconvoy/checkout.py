@@ -87,6 +87,7 @@ MACHINE_ENV = {
 # A throwaway worktree of a run (the union's, a rebase aside): never a
 # checkout, whatever `git worktree list` says.
 TMP_PREFIX = "nixconvoy-"
+GITLINK = "160000"  # a gitlink's mode in the index
 # Origin's ref beside the branches for a deploy under way, deleted by the
 # push that ends it: the deploy's announcement of its pending state
 # (PENDING_REFS/<branch>, pushed before anything is built - or, with
@@ -547,7 +548,13 @@ class GitQueries:
             case Commit(msg):
                 return ran(git("commit", "--quiet", "-m", msg, check=False))
             case AddAll():
-                return ran(git("add", "-A", check=False))
+                # A gitlink off its submodule's HEAD stays out: that HEAD
+                # is there whatever the resets do, so carrying it gains
+                # nothing and stops the rebase where upstream moved the pin.
+                raw = run(["git", "diff-files", "-z", "--raw", "--diff-filter=M", "--ignore-submodules=dirty"],
+                          check=False).stdout.split("\0")
+                links = [path for meta, path in zip(raw[::2], raw[1::2], strict=False) if meta.startswith(f":{GITLINK} ")]
+                return ran(git("add", "-A", "--", ":/", *[f":(top,exclude,literal){ln}" for ln in links], check=False))
             case Pop(mixed):
                 return ran(git("reset", "--quiet", "--mixed" if mixed else "--soft", "HEAD~1", check=False))
             case HeadSubject():
@@ -665,8 +672,14 @@ def pop_tmp_commits() -> None:
 
 def ensure_rebased() -> None:
     """Make HEAD contain origin/main, its staged and unstaged changes intact,
-    or die leaving the checkout as it was."""
+    or die leaving the checkout as it was.  The main checkout's working
+    trees of the submodules are then brought to its pins
+    (submodule.settle_repos)."""
+    from . import submodule  # noqa: PLC0415 - submodule builds on this module
+
     decide(RebaseParams(cfg().names, EnsureRebased()))
+    if work_branch_name() is None:
+        submodule.settle_repos(Path.cwd())
 
 
 def with_main(ref: str) -> str:
