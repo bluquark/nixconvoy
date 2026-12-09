@@ -29,7 +29,8 @@
 //! a branch tip its provenance recorded that origin's tip of the branch no
 //! longer carries.  Query::Fate asks git whether this deploy's union still
 //! holds it ("kept") or not ("abandoned": reset, dropped, force-pushed
-//! over, or landed and since undone), and the target's verdict line names
+//! over, or landed and since undone) - or cannot tell ("unknown": a tip
+//! never fetched, or one conflicting with the union) - and the target's verdict line names
 //! each abandoned increment the switch reverts:
 //! undeploy runs that switch itself; a branch reset by hand waits for the
 //! next deploy by anyone, and this is where the revert shows.  A
@@ -42,7 +43,12 @@
 //! Each target is judged against the union of its own lane (Params::unions;
 //! the union core's Lane): the other branches at the commits its deploy
 //! record holds of them, so a switch never rolls out what a branch's own
-//! checkout has not deployed there.
+//! checkout has not deployed there.  A lane whose union lacks an increment
+//! the target runs, the deploy's union holding it (or conflicting with it:
+//! holding it changed since, maybe), was cut short of it: the commit the
+//! record holds could not be placed on the branch.  The target
+//! is then refused as for an in-flight increment (Kind::Misplaced), not
+//! switched back past it.
 use super::{listed, Halt, Names, Query, Run, Script, BRANCHES_KEY};
 use crate::text;
 use serde::{Deserialize, Serialize};
@@ -159,6 +165,9 @@ pub enum Kind {
     Abandoned,
     /// Refused, but taken over by a --evict that names or reaches the target.
     Overridden,
+    /// Runs a branch's increment the deploy's union holds but the target's
+    /// lane lacks - refused.
+    Misplaced,
 }
 
 impl Kind {
@@ -172,11 +181,12 @@ impl Kind {
             Kind::LeftAlone => "left-alone",
             Kind::Abandoned => "abandoned",
             Kind::Overridden => "overridden",
+            Kind::Misplaced => "misplaced",
         }
     }
 
     pub fn refused(self) -> bool {
-        matches!(self, Kind::InFlight | Kind::Unlisted)
+        matches!(self, Kind::InFlight | Kind::Unlisted | Kind::Misplaced)
     }
 }
 
@@ -320,11 +330,21 @@ pub fn refusal(refused: &[(String, Kind, Option<String>)], remote: &str) -> Stri
     if refused.iter().any(|(_, k, _)| *k == Kind::Unlisted) {
         fixes.push(format!(text!(drift_fix_unlisted), BRANCHES_KEY = BRANCHES_KEY));
     }
+    if refused.iter().any(|(_, k, _)| *k == Kind::Misplaced) {
+        fixes.push(text!(drift_fix_misplaced).to_string());
+    }
     let fix = fixes.join(text!(drift_fix_joiner));
     let mut c = fix.chars();
     let fix: String = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
+    let misplaced = refused.iter().filter(|(_, k, _)| *k == Kind::Misplaced).count();
+    let headline = match misplaced {
+        0 => text!(drift_refused_lacks).to_string(),
+        n if n == refused.len() => text!(drift_refused_misplaced).to_string(),
+        _ => format!(text!(drift_refused_both), lacks = text!(drift_refused_lacks), misplaced = text!(drift_refused_misplaced)),
+    };
     format!(
         text!(drift_refused),
+        headline = headline,
         targets = targets.join(", "),
         run = if targets.len() == 1 { "runs" } else { "run" },
         them = if targets.len() == 1 { "it" } else { "them" },
@@ -338,7 +358,7 @@ type Fates = BTreeMap<(String, String, String), String>;
 
 /// Query::Fate's answer for `branch`'s increment at `tip` of the provenance
 /// `prov` in `union`, asked once per tip and union (`fates` memoises it
-/// across targets): "kept" or "abandoned".  The query names the deploying
+/// across targets): "kept", "abandoned" or "unknown".  The query names the deploying
 /// checkout when it is on this machine: one still on the branch keeps the
 /// increment.
 fn fate(s: &mut Script, branch: &str, tip: &str, union: &str, prov: &Provenance, p: &Params, fates: &mut Fates) -> Run<String> {
@@ -364,6 +384,30 @@ fn reverted(s: &mut Script, union: &str, prov: &Provenance, p: &Params, fates: &
         let short: String = tip.chars().take(12).collect();
         if fate(s, b, tip, union, prov, p, fates)? == "abandoned" {
             notes.push(format!(text!(drift_abandoned_increment), branch = b, short = short));
+        }
+    }
+    Ok(notes)
+}
+
+/// The increments a switch of a target of a lane of its own onto `lane`
+/// reverts though the deploy's union holds them - or may: they conflict
+/// with it - as "<branch>'s <sha>": the
+/// commit its record holds of the branch, misplaced on the branch (no
+/// rebase map entry, so taken for the one before it), cut the lane short.
+fn misplaced(s: &mut Script, lane: &str, prov: &Provenance, p: &Params, fates: &mut Fates) -> Run<Vec<String>> {
+    let mut notes = Vec::new();
+    for (b, tip) in &prov.tips {
+        if p.cx.tips.get(b) == Some(tip) {
+            continue;
+        }
+        if fate(s, b, tip, lane, prov, p, fates)? != "abandoned" {
+            continue;
+        }
+        let short: String = tip.chars().take(12).collect();
+        match fate(s, b, tip, &p.union, prov, p, fates)?.as_str() {
+            "kept" => notes.push(format!(text!(drift_misplaced_increment), branch = b, short = short)),
+            "unknown" => notes.push(format!(text!(drift_misplaced_conflicting), branch = b, short = short)),
+            _ => {}
         }
     }
     Ok(notes)
@@ -402,12 +446,19 @@ pub fn program(s: &mut Script, p: &Params) -> Run<Outcome> {
             if let Some((b, None)) = &prov.pending {
                 if !p.cx.tips.contains_key(b) {
                     if let Some(tip) = prov.tips.get(b) {
-                        if fate(s, b, tip, union, prov, p, &mut fates)? != "kept" {
+                        if fate(s, b, tip, union, prov, p, &mut fates)? == "abandoned" {
                             let who = format!(text!(drift_who_untimed), machine = prov.machine, checkout = prov.checkout, pid = prov.pid);
                             (kind, why) = (Kind::CatchUp, format!(text!(drift_branch_gone), branch = b, who = who));
                         }
                     }
                 }
+            }
+        }
+        if let (Kind::ThisBranch | Kind::CatchUp, Some(prov), Some(lane)) = (kind, prov.as_ref(), p.unions.get(h)) {
+            let notes = misplaced(s, lane, prov, p, &mut fates)?;
+            if !notes.is_empty() {
+                let w = format!(text!(drift_misplaced), why = why, notes = notes.join(", "));
+                (kind, why) = demote(Kind::Misplaced, w, take_over, reached);
             }
         }
         if kind.refused() {

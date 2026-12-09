@@ -980,8 +980,9 @@ def ensure_sole_writer(wb: str) -> str:
 def push_refspecs(wb: str, lease: str) -> list[str]:
     """The work branch's local tip, CAS against `lease`: origin's tip as
     ensure_sole_writer proved it this checkout's ("" for no branch); its
-    rebase map with it when origin's differs, so the two are pushed atomically."""
-    mine = rev(f"{REWRITTEN_REFS}/{wb}")
+    rebase map with it when origin's differs, so the two are pushed atomically:
+    origin's merged in, the branch's lease proving it this checkout's to push."""
+    mine = rev(f"{REWRITTEN_REFS}/{wb}") and merge_rebase_map(wb, f"refs/heads/{wb}")
     rebase_map = [f"+{REWRITTEN_REFS}/{wb}:{REBASE_MAP_REFS}/{wb}"] if mine and mine != rev(f"{REBASE_MAP_REFS}/{wb}") else []
     return [f"{wb}:refs/heads/{wb}", f"--force-with-lease=refs/heads/{wb}:{lease}", *rebase_map]
 
@@ -1282,7 +1283,10 @@ def push_deployed(wb: str | None, ann: Announce | None, records: dict[str, str],
     cleared announcements as fetched deleted, each leased on what it held,
     a refusal tolerated (the target switched meanwhile; a hand clear or
     another deploy got there first; what stays is swept by the next deploy
-    ending well).  A failure is told, not fatal: the next run's push
+    ending well).  Last, when origin holds the branch's tip but another
+    rebase map, this repository's merged with origin's as fetched
+    (merge_rebase_map), leased on that, a refusal told (another clone's
+    map pushed first: the next push merges it in).  A failure is told, not fatal: the next run's push
     retries all of it (the records chain on what is there, the branch's
     announcement stays for it).  Another writer of the branch since the
     check before the switches (a later fetch brought its tip) is the
@@ -1300,6 +1304,13 @@ def push_deployed(wb: str | None, ann: Announce | None, records: dict[str, str],
             refspecs += push_refspecs(wb, rev(remote_ref(wb)) or "")
             pushed = (wb, head)
             what.append(strings.CHECKOUT_PUSHING_BRANCH(wb=wb, sha=head[:12]))
+    rebase_map: list[str] = []
+    if (wb and head and current_branch() == wb and rev(remote_ref(wb)) == head
+            and (mine := rev(f"{REWRITTEN_REFS}/{wb}")) and mine != (theirs := rev(f"{REBASE_MAP_REFS}/{wb}"))):
+        mine = merge_rebase_map(wb, head)
+        if mine != theirs:
+            rebase_map = [f"{mine}:{REBASE_MAP_REFS}/{wb}", f"--force-with-lease={REBASE_MAP_REFS}/{wb}:{theirs or ''}"]
+            what.append(strings.CHECKOUT_PUSHING_REBASE_MAP(wb=wb))
     refspecs += [f"+{sha}:refs/heads/{DEPLOYED_PREFIX}/{h}" for h, sha in records.items()]
     recorded = [*records, *(attested or {})]
     what += ([strings.CHECKOUT_PUSHING_RECORDS(n=len(recorded))] if term.LIVE and recorded
@@ -1317,7 +1328,7 @@ def push_deployed(wb: str | None, ann: Announce | None, records: dict[str, str],
     sweep = {f"{PENDING_REFS}/{k}": sha for k, sha in announcements()[1].items()}
     attest = [a for h, (sha, on) in (attested or {}).items()
               for a in (f"{sha}:refs/heads/{DEPLOYED_PREFIX}/{h}", f"--force-with-lease=refs/heads/{DEPLOYED_PREFIX}/{h}:{on}")]
-    if not refspecs and not sweep and not attest:
+    if not refspecs and not sweep and not attest and not rebase_map:
         return problem
     term.say(strings.CHECKOUT_PUSHING(what=", ".join(what) or strings.CHECKOUT_PUSHING_CLEARED))
     if refspecs:
@@ -1331,6 +1342,12 @@ def push_deployed(wb: str | None, ann: Announce | None, records: dict[str, str],
             note_pushed(*pushed)
     if attest or sweep:
         git_remote("push", cfg().remote, *attest, *delete_args(sweep), check=False)
+    mp = git_remote("push", cfg().remote, *rebase_map, check=False) if rebase_map else None
+    if mp is not None and mp.returncode != 0:
+        output = "\n".join(x for x in ((mp.stdout or "").strip(), (mp.stderr or "").strip()) if x)
+        print(strings.CHECKOUT_REBASE_MAP_REFUSED(wb=wb) if "stale info" in output else
+              strings.CHECKOUT_PUSH_DEPLOYED_FAILED(output=strings.CHECKOUT_PUSH_OUTPUT(output=output) if output else ""),
+              file=sys.stderr)
     return problem
 
 
@@ -1470,9 +1487,10 @@ def read_rebase_map(branch: str, *, local: bool = False) -> dict[str, str]:
     """`branch`'s rebase map as origin has it (as fetched) - or, `local`, as
     this repository's own rebases left it, origin's when it made none:
     each commit a rebase of the branch replayed, by its rewrite on the
-    branch.  A deploy record names the commit of the branch its target
-    runs; this is how that commit is found on the branch after a rebase
-    (lanes.carried_commit)."""
+    branch, and each increment a target runs that a deploy minted anew
+    (deploy.superseded), by the commit that replaced it.  A deploy record
+    names the commit of the branch its target runs; this is how that
+    commit is found on the branch after a rebase (lanes.carried_commit)."""
     for ref in ([f"{REWRITTEN_REFS}/{branch}"] if local else []) + [f"{REBASE_MAP_REFS}/{branch}"]:
         p = run(["git", "cat-file", "blob", f"{ref}:{REBASE_MAP_FILE}"], check=False)
         if p.returncode != 0:
@@ -1495,6 +1513,24 @@ def write_rebase_map(branch: str, rewritten: dict[str, str]) -> None:
     tree = out(["git", "mktree"], input=f"100644 blob {blob}\t{REBASE_MAP_FILE}\n")
     commit = out(["git", "commit-tree", tree, "-m", strings.CHECKOUT_REBASE_MAP_SUBJECT(branch=branch)], env=MACHINE_ENV)
     git("update-ref", f"{REWRITTEN_REFS}/{branch}", commit)
+
+
+def merge_rebase_map(branch: str, tip: str) -> str:
+    """This repository's rebase map of `branch` with origin's (as fetched)
+    merged in, of rewrites the branch holds at `tip` alone, its own entry
+    for a commit first: its commit - "" (nothing to push over origin's)
+    when the branch's commits cannot be listed."""
+    p = run(["git", "rev-list", f"{main_ref()}..{tip}"], check=False)
+    if p.returncode != 0:
+        print(strings.CHECKOUT_REBASE_MAP_UNMERGED(wb=branch, problem=p.stderr.strip()), file=sys.stderr)
+        return ""
+    held = set(p.stdout.split())
+    mine, theirs = read_rebase_map(branch, local=True), read_rebase_map(branch)
+    merged = {old: new for old in {**theirs, **mine}
+              if (new := mine.get(old) if mine.get(old) in held else theirs.get(old)) in held}
+    if merged != mine:
+        write_rebase_map(branch, merged)
+    return rev(f"{REWRITTEN_REFS}/{branch}") or ""
 
 
 def note_rewritten(branch: str, rewritten: dict[str, str], held: set[str]) -> None:
@@ -1587,11 +1623,12 @@ def increment_fate(branch: str, tip: str, union: str, checkout: str | None, at: 
     on origin, not absent), or merging it into the union changes nothing but MSG_FILE
     (rebased, redeployed after a failed switch, landed intact).  A tip this
     repository never fetched, or one conflicting with the union (its lines
-    changed since, by whatever), is "kept" too: nothing to announce.
-    Otherwise the union lacks it: "abandoned" (reset, dropped with its
-    subagent worktree, force-pushed over, or landed and since undone)."""
+    changed since, by whatever), is "unknown": nothing to announce.
+    Otherwise the union lacks it: "abandoned" (reset, dropped
+    with its subagent worktree, force-pushed over, or landed and since
+    undone)."""
     if rev(f"{tip}^{{commit}}") is None:
-        return "kept"
+        return "unknown"
     up = at or remote_ref(branch)
     if rev(up) is not None:
         if is_ancestor(tip, up):
@@ -1599,8 +1636,10 @@ def increment_fate(branch: str, tip: str, union: str, checkout: str | None, at: 
     elif checkout and Path(checkout).is_dir() and branch_at(Path(checkout)) == branch:
         return "kept"
     p = run(["git", "merge-tree", "--write-tree", "--messages", union, tip], check=False)
+    if p.returncode == 1:  # conflicts; any other failure is git's own
+        return "unknown"
     if p.returncode != 0:
-        return "kept"
+        die(strings.CHECKOUT_FATE_FAILED(tip=tip, union=union, output=(p.stderr or p.stdout or "").strip()))
     merged = p.stdout.split("\n", 1)[0].strip()
     if not merged or tree_less_msg(merged) == rev(f"{union}^{{tree}}"):
         return "kept"

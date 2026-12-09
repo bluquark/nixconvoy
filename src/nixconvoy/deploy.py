@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
@@ -36,11 +37,13 @@ from .checkout import (
     ensure_sole_writer,
     fetch_origin,
     note_pushed,
+    note_rewritten,
     origin_tips,
     pending_announcements,
     pop_tmp_commits,
     push_deployed,
     push_work_branch,
+    read_rebase_map,
     record_commit,
     staged_differs,
     staged_snapshot,
@@ -48,7 +51,7 @@ from .checkout import (
     with_main,
     work_branch_name,
 )
-from .config import CustomSwitch, SwitchPolicy, cfg, main_ref, remote_ref, repo_names
+from .config import MSG_FILE, CustomSwitch, SwitchPolicy, cfg, main_ref, remote_ref, repo_names
 from .guard import binary, decide
 from .memo import Top
 from .proc import PERF, Fail, die, dump_json, is_ancestor, load_json, out, rev
@@ -201,6 +204,59 @@ def unrecorded(target: str, ran: tuple[dict[str, object], str] | None, provenanc
         return ""
     tip = lanes.history_tip(target)
     return r if tip is None or not is_ancestor(r, tip) else ""
+
+
+def patch_ids(*log_args: str) -> dict[str, str]:
+    """The patch-id of each non-merge commit `git log` lists, by commit:
+    whitespace counts, MSG_FILE does not (a redo may reword it).  The
+    patches pass as bytes, as they are: a secret diffs as text, and the
+    last hunk's newline counts."""
+    patches = subprocess.run(["git", "log", "-p", "--binary", "--no-merges", "--format=commit %H", *log_args,
+                              "--", ":(top)", f":(top,exclude){MSG_FILE}"], capture_output=True, check=True).stdout
+    ids = subprocess.run(["git", "patch-id", "--verbatim"], input=patches, capture_output=True, check=True).stdout
+    pairs = (ln.split() for ln in ids.decode().splitlines())
+    return {c: p for p, c in pairs}
+
+
+def same_place(branch: str, c: str, m: str, tip: str) -> bool:
+    """Whether the branch's commit `m` (at `tip`) sits where `c` did: on the
+    same parent, on main both (each the branch's first increment), or on
+    the commit standing for `c`'s parent (lanes.carried_commit) - so `m`
+    and what precedes it are no more than what a target running `c` runs."""
+    pc, pm = rev(f"{c}^"), rev(f"{m}^")
+    if pc is None or pm is None:
+        return False
+    if pc == pm or (is_ancestor(pc, main_ref()) and is_ancestor(pm, main_ref())):
+        return True
+    return lanes.carried_commit(branch, pc, tip, local=True) == pm
+
+
+def superseded(branch: str, tip: str, docs: list[dict[str, object]]) -> dict[str, str]:
+    """The increments of `branch` that targets run (`docs`, their records)
+    though the branch at `tip` lacks them and its rebase map places none,
+    each by the branch's one commit of the same change in the same place
+    (same_place): the deployed_commit of
+    a stage since redone, or of a run that died or whose switch failed
+    elsewhere before adopting it, minted anew since.  Unmapped, one reads
+    to carried_commit as a commit a rebase dropped, standing for the one
+    before it, and a deploy elsewhere would union the branch for that
+    target without it."""
+    known = read_rebase_map(branch, local=True)
+    loose: set[str] = set()
+    for doc in docs:
+        pend, branches = doc.get("pending"), doc.get("branches")
+        c = branches.get(branch) if isinstance(branches, dict) else None
+        if (isinstance(c, str) and isinstance(pend, dict) and pend.get("branch") == branch
+                and pend.get("head") == c and c not in known and rev(f"{c}^{{commit}}") is not None
+                and not is_ancestor(c, tip)):
+            loose.add(c)
+    if not loose:
+        return {}
+    on_branch: dict[str, list[str]] = {}
+    for m, p in patch_ids(f"{main_ref()}..{tip}").items():
+        on_branch.setdefault(p, []).append(m)
+    return {c: same[0] for c, p in patch_ids("--no-walk", *sorted(loose)).items()
+            if len(same := on_branch.get(p, [])) == 1 and same_place(branch, c, same[0], tip)}
 
 
 def record_switched(switched: dict[str, bool], records: dict[str, str], tops: dict[str, Top]) -> None:
@@ -948,6 +1004,23 @@ def run_deploy(filter_targets: list[str], candidates: list[str], all_targets: li
     if committed:
         assert wb is not None
         adopt_commit(wb, committed)
+    # A target this pass did not switch may run an increment the branch
+    # holds under another commit: the rebase map says so, pushed with the
+    # branch or alone.  Failing that, a lane elsewhere refuses the target
+    # (Kind::Misplaced): the switches' records still go out.
+    if wb is not None and current_branch() == wb and (tip := rev(f"refs/heads/{wb}")) is not None:
+        try:
+            # A target the probe could not reach is taken to run its history's tip.
+            ran = [doc for h, r in running_records().items() if h not in plan and (doc := (
+                r[0] if r is not None else lanes.history_doc(h) if probed[h].running is None else None)) is not None]
+            if moved := superseded(wb, tip, ran):
+                note_rewritten(wb, moved, set(subprocess.run(["git", "rev-list", f"{main_ref()}..{tip}"], capture_output=True,
+                                                             check=True).stdout.decode().split()))
+        except subprocess.CalledProcessError as e:
+            said = (e.stderr or b"").decode(errors="replace").strip() or str(e)
+            print(strings.DEPLOY_SUPERSEDED_FAILED(wb=wb, problem=said), file=sys.stderr)
+        except Exception:  # noqa: BLE001 - the records' push must not depend on it
+            print(strings.DEPLOY_SUPERSEDED_FAILED(wb=wb, problem=traceback.format_exc().strip()), file=sys.stderr)
     # A local main ahead of origin is pushed by its owner once every
     # target it affects has switched.
     with commit_push(wb, committed=bool(committed)):

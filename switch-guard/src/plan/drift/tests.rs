@@ -211,6 +211,11 @@ fn refusal_advice() {
     assert_eq!(a.matches("looks dead").count(), 1);
     assert!(a.contains(&format!("git push origin :{PENDING_REFS}/{BRANCH} - or push {BRANCH} from its checkout")), "{a}");
     assert!(!a.contains("Re-run once"), "{a}");
+    let a = refusal(&[("side1".into(), Kind::Misplaced, None), ("side6".into(), Kind::InFlight, None)], "origin");
+    assert!(
+        a.contains("side1, side6 run another checkout's work this union lacks, or work this union holds that a lane cut would revert"),
+        "{a}"
+    );
     let a = refusal(&[("side1".into(), Kind::InFlight, Some("main@chikuwa".into())), ("side6".into(), Kind::InFlight, None)], "origin");
     assert!(
         a.contains("from its checkout; or the deploy of main looks dead")
@@ -353,6 +358,59 @@ fn names_the_abandoned_increments() {
     let (asked, fx, _) = run_with(p, "abandoned");
     assert!(asked.is_empty());
     assert!(fx.is_empty(), "{fx:?}");
+}
+
+/// A target of a lane of its own running an increment its lane's union
+/// lacks though the deploy's holds it: refused, left alone when this
+/// checkout's work does not reach it; one both unions lack is reverted aloud.
+#[test]
+fn refuses_a_lane_short_of_what_its_target_runs() {
+    let b = base();
+    let (u, v) = ("u".repeat(40), "v".repeat(40));
+    let pushed = doc(OLD, OTHER, None, &[], T0);
+    let mut p =
+        params(&["chikuwa", "choko"], &["chikuwa", "choko"], (false, false), &[("chikuwa", Some(pushed.clone())), ("choko", Some(pushed))]);
+    p.cx = cx(&[(BRANCH, &b)]);
+    p.unions.insert("chikuwa".into(), v.clone());
+    let fated = |p: Params, full: &'static str, lane: &'static str| {
+        let u = u.clone();
+        drive(Replay::new(p, program), 64, move |q| match q {
+            Query::Fate { union, .. } => Reply::Text(Some(if *union == u { full } else { lane }.into())),
+            q => panic!("drift asked {q:?}"),
+        })
+    };
+    let by_union = |p: Params, lane: &'static str| fated(p, "kept", lane);
+    let (_, fx, out) = by_union(p.clone(), "abandoned");
+    let msg = out.unwrap_err();
+    assert!(
+        msg.starts_with("nothing switched or committed: chikuwa runs work this union holds that a lane cut would revert")
+            && msg.contains("Redeploy that branch from its checkout"),
+        "{msg}"
+    );
+    assert!(
+        matches!(&fx[0], Effect::Print(l) if l.starts_with("  chikuwa: refused:") && l.contains(&format!("its lane would revert {BRANCH}'s hhhhhhhhhhhh, which this union does not abandon"))),
+        "{fx:?}"
+    );
+    p.reached.remove("chikuwa");
+    let (_, fx, out) = by_union(p.clone(), "abandoned");
+    let out = out.unwrap();
+    assert_eq!(out.plan, ["choko"]);
+    assert_eq!(out.drift["chikuwa"].0, Kind::LeftAlone);
+    assert!(matches!(&fx[0], Effect::Print(l) if l.starts_with("  chikuwa: left alone:")), "{fx:?}");
+    // Kept by its lane too: switched.
+    let (_, _, out) = by_union(p.clone(), "kept");
+    assert_eq!(out.unwrap().plan, ["chikuwa", "choko"]);
+    // Conflicting with the deploy's union (or never fetched): not abandoned
+    // by it either, so refused all the same, and said so.
+    let mut q = p.clone();
+    q.reached.insert("chikuwa".into());
+    let (_, fx, out) = fated(q, "unknown", "abandoned");
+    assert!(out.is_err());
+    assert!(matches!(&fx[0], Effect::Print(l) if l.contains("hhhhhhhhhhhh (conflicting with this union)")), "{fx:?}");
+    // Lacked by both: abandoned, reverted aloud.
+    let (_, fx, out) = run_with(p, "abandoned");
+    assert_eq!(out.unwrap().plan, ["chikuwa", "choko"]);
+    assert!(matches!(&fx[0], Effect::Print(l) if l.contains(&format!("reverting {BRANCH}'s abandoned increment"))), "{fx:?}");
 }
 
 #[test]

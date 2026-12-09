@@ -327,6 +327,10 @@ CHECKOUT_PUSH_OUTPUT = M(":\n{output}")
 CHECKOUT_PUSHING_CLEARED = "the cleared announcement"
 # On a terminal, in place of the deploy records' branches.
 CHECKOUT_PUSHING_RECORDS = M("{n} deploy record(s)")
+CHECKOUT_PUSHING_REBASE_MAP = M("{wb}'s rebase map")
+CHECKOUT_REBASE_MAP_UNMERGED = M("note: origin's rebase map of {wb} could not be merged into this one, so neither is pushed: {problem}")
+CHECKOUT_FATE_FAILED = M("git merge-tree of {tip} into {union} failed: {output}")
+CHECKOUT_REBASE_MAP_REFUSED = M("note: origin's rebase map of {wb} moved since the fetch; the next deploy's push merges it in and retries")
 
 # --- checkout.py: worktree locks
 CHECKOUT_NO_LOCK_REASON = "no reason given"
@@ -399,6 +403,7 @@ DEPLOY_REACHES_NO_TARGET = "the increment reaches no target"
 DEPLOY_NOTHING_STAGED = "nothing is staged; stage the change or drop -m"
 DEPLOY_ANNOUNCEMENT_KEPT_RECORDS = M("note: {targets} were switched (or a switch was started), so this deploy's announcement stays, carrying their deploy records: re-run to finish the deploy, or clear it (git push {remote} :{pending_refs}/{key})")
 DEPLOY_ANNOUNCEMENT_KEPT_INCREMENT = M("note: {targets} run this checkout's unpushed increment (or a switch onto it was started), so its announcement stays: re-run to finish the deploy, or clear it to have the increment reverted by the next deploy there (git push {remote} :{pending_refs}/{key})")
+DEPLOY_SUPERSEDED_FAILED = M("note: the increments of {wb} a target runs under an earlier commit went unmapped, so a deploy elsewhere refuses that target: {problem}")
 DEPLOY_RECORDING_SWITCHED = M("note: {targets} switched, so the deploy records go to {prefix}/<target> all the same")
 DEPLOY_UNREACHABLE = M("unreachable: {targets}; {NOTHING_DONE}; fix connectivity (or restrict targets) and re-run{reasons}")
 DEPLOY_UNREACHABLE_REASON = M("\n  ssh {address}: {error}")

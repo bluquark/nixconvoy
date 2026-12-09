@@ -190,7 +190,8 @@ pub enum Query {
     /// it, or `checkout` (the deploying one, on this machine) still has the
     /// branch checked out - its first push on its way, or its switch
     /// failed - or merging it into `union` changes nothing (rebased,
-    /// redeployed, landed intact), else "abandoned" -> Text.
+    /// redeployed, landed intact); "unknown" for a tip never fetched or
+    /// one conflicting with `union`; else "abandoned" -> Text.
     Fate {
         branch: String,
         tip: String,

@@ -1555,6 +1555,46 @@ def lanes_cases(d: Path) -> None:
         assert checkout.read_rebase_map(other) == {was1: o1}
         assert checkout.read_rebase_map(wb) == {} and checkout.read_rebase_map(wb, local=True) == {}
 
+        # An increment a target was switched onto, minted anew by a redone
+        # stage (or a re-run) before the branch took it: superseded by the
+        # branch's commit of the same change, else it stands for its parent.
+        minted = sh(co, "commit-tree", f"{tip}^{{tree}}", "-p", o2, "-m", "o3, as a first stage minted it")
+        minted2 = sh(co, "commit-tree", f"{o2}^{{tree}}", "-p", o1, "-m", "o2, as a first stage minted it")
+        apart = sh(co, "commit-tree", f"{o1}^{{tree}}", "-p", o2, "-m", "a change the branch never took")
+        assert lanes.carried_commit(other, minted, tip) == o2
+
+        def ran(c: str, branch: str = other) -> dict[str, object]:
+            return {"branches": {other: c}, "pending": {"branch": branch, "head": c}}
+
+        assert deploy.superseded(other, tip, [ran(minted), ran(minted2), ran(o2), ran(apart)]) == {
+            minted: tip, minted2: o2}
+        assert deploy.superseded(other, tip, [ran(minted, branch=wb), {"branches": {other: minted}}]) == {}
+        # The same change on another parent (o2 between them on the branch):
+        # the branch's commit carries o2, which a target running it lacks.
+        readme = sh(co, "rev-parse", f"{tip}:README.md")
+        tree = proc.out(["git", "mktree"], cwd=str(co), input="\n".join(
+            f"100644 blob {readme}\tREADME.md" if ln.endswith("\tREADME.md") else ln
+            for ln in sh(co, "ls-tree", o1).splitlines()) + "\n")
+        displaced = sh(co, "commit-tree", tree, "-p", o1, "-m", "o3 before o2")
+        assert deploy.superseded(other, tip, [ran(displaced)]) == {}
+        # A patch that is no UTF-8 (a small secret diffs as text) has its patch-id all the same.
+        secret = d / "secret.age"
+        secret.write_bytes(b"\xd0\xff age\r\n")
+        blob = sh(co, "hash-object", "-w", str(secret))
+        tree = proc.out(["git", "mktree"], cwd=str(co), input=f"100644 blob {blob}\tsecret.age\n")
+        raw = sh(co, "commit-tree", tree, "-p", main0, "-m", "a secret")
+        assert list(deploy.patch_ids("--no-walk", raw)) == [raw]
+        rebase_map({was1: o1, minted: tip})
+        assert lanes.carried_commit(other, minted, tip) == tip
+        assert deploy.superseded(other, tip, [ran(minted)]) == {}, "the rebase map places it already"
+        rebase_map({was1: o1})
+        # This repository's map merged with origin's: its own entries first,
+        # origin's where its own is no rewrite the branch holds.
+        checkout.write_rebase_map(other, {was1: "f" * 40, "e" * 40: o2})
+        checkout.merge_rebase_map(other, tip)
+        assert checkout.read_rebase_map(other, local=True) == {was1: o1, "e" * 40: o2}
+        sh(co, "update-ref", "-d", f"{checkout.REWRITTEN_REFS}/{other}")
+
         # The targets behind the branch: those reading what it changed past
         # the commit their record holds.
         head = sh(co, "rev-parse", "HEAD")
@@ -2450,6 +2490,7 @@ def git_cases(d: Path) -> None:
         assert as_if == {wb9: parent} and state(co9) == before and proc.rev(f"refs/remotes/origin/{wb9}") == tip
         assert checkout.increment_fate(wb9, tip, parent, None) == "kept"
         assert checkout.increment_fate(wb9, tip, parent, None, parent) == "abandoned"
+        assert checkout.increment_fate(wb9, "f" * 40, parent, None, parent) == "unknown", "never fetched"
         with contextlib.redirect_stdout(io.StringIO()) as out:
             assert commands.undeploy()
         said = out.getvalue()
@@ -2613,6 +2654,30 @@ def announce_cases(d: Path) -> None:
         sh(co, *checkout.fetch_args())
         assert proc.rev(f"refs/remotes/origin/{checkout.DEPLOYED_PREFIX}/a") == rec2
         assert proc.rev(f"refs/remotes/origin/{checkout.DEPLOYED_PREFIX}/b") == rec2
+        # The rebase map moved with the branch on origin as it is: the map alone.
+        checkout.note_rewritten(wb, {"d" * 40: committed}, {committed})
+        checkout.push_deployed(wb, None, {})
+        sh(co, *checkout.fetch_args())
+        assert checkout.read_rebase_map(wb) == {"d" * 40: committed}
+        # Leased on origin's map as fetched, apart from the atomic push: one
+        # another clone pushed since stays, the records land all the same.
+        def git_in(where: Path, *args: str, text: str) -> str:
+            return subprocess.run(["git", *args], cwd=where, input=text, check=True, capture_output=True,
+                                  text=True).stdout.strip()
+
+        blob = git_in(seed, "hash-object", "-w", "--stdin", text=proc.dump_json({"rewritten": {"f" * 40: committed}}))
+        tree = git_in(seed, "mktree", text=f"100644 blob {blob}\t{checkout.REBASE_MAP_FILE}\n")
+        theirs = sh(seed, "commit-tree", tree, "-m", "another clone's map")
+        sh(seed, "push", "--quiet", "origin", f"+{theirs}:{checkout.REBASE_MAP_REFS}/{wb}")
+        checkout.note_rewritten(wb, {"e" * 40: committed}, {committed})
+        assert "the next deploy's push merges it in" in warned(lambda: checkout.push_deployed(wb, None, {"a": rec2}))
+        assert sh(seed, "ls-remote", "origin", f"{checkout.REBASE_MAP_REFS}/{wb}").split()[0] == theirs
+        sh(co, *checkout.fetch_args())
+        assert proc.rev(f"refs/remotes/origin/{checkout.DEPLOYED_PREFIX}/a") == rec2
+        # The next push retries it, merged with what that fetch brought and leased on it.
+        checkout.push_deployed(wb, None, {})
+        sh(co, *checkout.fetch_args())
+        assert checkout.read_rebase_map(wb) == {"d" * 40: committed, "e" * 40: committed, "f" * 40: committed}
         # Nothing to push: no push made.
         with mock.patch.object(checkout, "git_remote", side_effect=AssertionError("pushed")):
             checkout.push_deployed(wb, None, {})
