@@ -125,6 +125,7 @@ class UnionQueries(GitQueries):
                 return ran(git("commit", "--quiet", "--no-edit", "--no-verify", cwd=wt, env=MACHINE_ENV, check=False))
             case StripTree():
                 git("rm", "--quiet", "--ignore-unmatch", "-f", MSG_FILE, cwd=wt)
+                submodule.pin_built(Path(wt))
                 p = run(["git", "write-tree"], cwd=wt, check=False)
                 return Text(p.stdout.strip() if p.returncode == 0 else None)
             case Head():

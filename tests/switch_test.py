@@ -3605,6 +3605,217 @@ def submodule_cases(d: Path) -> None:
         assert good and proc.is_ancestor(sh(seed, "rev-parse", "HEAD"), "HEAD", cwd=str(co5)), status
         assert proc.is_ancestor(seven, "HEAD", cwd=str(ax5)) and submodule.branch_at(ax5) == wb5
         assert (ax5 / "tool5.py").read_text() == "edited\n" and (ax5 / "own.txt").exists()
+
+        # A MSG_FILE the worktree tracks rides on its branch, which the
+        # checkout pins as ever, and is no part of a build: the pin file
+        # records the commit stripped of it, kept on the origin under
+        # PAST_REFS by the branch's push, and the union pins that - the
+        # very pin file a landing of it leaves on main.
+        co4, wb4 = d / "homelab4", "work/tester/4"
+        sh(d, "clone", "--quiet", str(origin), str(co4))
+        os.chdir(co4)
+        checkout.ensure_on_work_branch(wb4)
+        ax4 = submodule.create("dep", wb4)
+        dep4 = co4 / ".git/modules/dep"
+        submodule.sync(wb4, None)
+
+        def at4(rev: str, fmt: str = "%ct") -> str:
+            return sh(ax4, "show", "-s", f"--format={fmt}", rev)
+
+        def tree4(rev: str) -> str:
+            return sh(ax4, "rev-parse", f"{rev}^{{tree}}")
+
+        def files4(rev: str) -> list[str]:
+            return sh(ax4, "ls-tree", "--name-only", rev).split()
+
+        def pin4(ref: str = "") -> dict[str, Any]:
+            return json.loads(sh(co4, "show", f"{ref}:{pin_file}"))
+
+        def unioned4() -> tuple[str, str]:
+            """What a union's strip leaves of the checkout's HEAD: its pin and pin file."""
+            wt = d / "union4"
+            sh(co4, "worktree", "add", "--quiet", "--detach", str(wt), "HEAD")
+            try:
+                submodule.pin_built(wt)
+                return sh(wt, "rev-parse", f":{path}"), sh(wt, "show", f":{pin_file}")
+            finally:
+                sh(co4, "worktree", "remove", "--force", str(wt))
+
+        by_tree = mock.patch.object(submodule, "nar_hash", lambda _name, repo, sha: "nar:" + sh(repo, "rev-parse", f"{sha}^{{tree}}"))
+        by_tree.start()
+        put(ax4, "tool4.py", "four\n")
+        put(ax4, "COMMIT_MSG.md", "dep: four, in its own words\n")
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": "2096-01-01T00:00:00Z"}):
+            told = submodule.sync(wb4, "dep: four")
+        f1 = sh(ax4, "rev-parse", "HEAD")
+        s1 = submodule.built(ax4, f1)
+        assert pinned(co4) == f1 and s1 != f1 and at4(s1, "%P") == f1 and at4(s1) == at4(f1), (f1, s1)
+        assert files4(f1) == ["COMMIT_MSG.md", *files4(s1)] and sh(ax4, "show", f"{s1}:tool4.py") == "four"
+        assert submodule.built(dep4, f1) == s1 and submodule.built(ax4, s1) == s1  # the same wherever it is made
+        assert dep_ref(f"refs/heads/{wb4}") == f1 and dep_ref(f"{submodule.PAST_REFS}/{wb4}/{s1}") == s1
+        assert len(told) == 2 and "pushed" in told[0] and f"pinned on {f1[:12]}" in told[1], told
+        assert pin4() == {"committed": int(at4(f1)), "narHash": f"nar:{tree4(s1)}", "built": s1}
+        assert submodule.sync(wb4, "again") == [] and submodule.sync(wb4, None, dry=True) == []
+        sh(co4, "commit", "--quiet", "-m", "dep: four")
+        assert not sh(co4, "status", "--porcelain")  # the gitlink is the worktree's HEAD
+        u1 = unioned4()
+        assert u1 == (s1, submodule.pin_text(int(at4(f1)), f"nar:{tree4(s1)}").strip()), u1
+        # The pin file told from one not of what is built, or malformed there.
+        assert not submodule.pin_stale(dep(co4), f1, sh(co4, "show", f":{pin_file}"))
+        assert submodule.pin_stale(dep(co4), f1, submodule.pin_text(int(at4(f1)), f"nar:{tree4(f1)}"))
+        assert submodule.pin_stale(dep(co4), s1, sh(co4, "show", f":{pin_file}"))
+        assert submodule.pin_stale(dep(co4), f1, json.dumps({"committed": int(at4(f1)), "narHash": "n", "built": {"rev": "x"}}))
+        # The stripped commit is pinned for as long as a branch's pin file names it.
+        sh(co4, "push", "--quiet", "origin", wb4)
+        sh(co4, *checkout.fetch_args())
+        assert {f1, s1} <= submodule.pinned_revs(dep(co4))
+        # A commit of the message alone moves the pin with the branch and nothing of what is built.
+        put(ax4, "COMMIT_MSG.md", "dep: four, reworded\n")
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": "2097-01-01T00:00:00Z"}):
+            told = submodule.sync(wb4, "dep: its message")
+        f2 = sh(ax4, "rev-parse", "HEAD")
+        assert f2 != f1 and pinned(co4) == f2 and submodule.built(ax4, f2) == s1 and len(told) == 2, told
+        assert pin4() == pin4("HEAD")
+        sh(co4, "commit", "--quiet", "-m", "dep: its message")
+        assert unioned4() == u1 and not sh(co4, "status", "--porcelain")
+        # The landing of what was built keeps its date and tree - the
+        # branch's own tips, the same tree but for the message, dating
+        # nothing later - under the message as the worktree has it: main's
+        # pin file is the union's.
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": "2098-01-01T00:00:00Z"}):
+            landing = submodule.prepare_one(dep(co4), wb4, "the fallback")
+        assert landing.pending == landing.landed and landing.settle and tree4(landing.landed) == tree4(s1)
+        assert at4(landing.landed) == at4(s1) and at4(landing.landed, "%s") == "dep: four, reworded"
+        assert sh(ax4, "rev-parse", "HEAD") == f2 and pinned(co4) == f2
+        tip4 = submodule.pinned_commit(sh(co4, "rev-parse", "HEAD"), [landing], co4)
+        assert sh(co4, "show", f"{tip4}:{pin_file}") == u1[1]
+        # A pin file of the head's own facts (one from before "built": the
+        # message in its hash) is not what a landing would keep: dated
+        # now.  Where the origin does not keep what is built, the file is
+        # of it all the same, unnamed - what an evaluation filtering the
+        # message out reads of the pin - and a landing keeps that; the
+        # next deploy's push lets it name the rev.
+        raw = submodule.pin_text(int(at4(f2)), f"nar:{tree4(f2)}")
+        bare = submodule.pin_text(int(at4(s1)), f"nar:{tree4(s1)}")
+        submodule.put_pin(dep(co4), raw, co4)
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": "2098-01-01T00:00:00Z"}):
+            assert at4(submodule.prepare_one(dep(co4), wb4, "the fallback").landed) != at4(s1)
+        sh(ax4, "push", "--quiet", "origin", f":{submodule.PAST_REFS}/{wb4}/{s1}")
+        sh(ax4, "update-ref", "-d", f"{submodule.PAST_REFS}/{wb4}/{s1}")
+        assert submodule.pin_stale(dep(co4), f2, raw) and submodule.pin_content(dep(co4), f2, co4) == bare
+        assert not submodule.pin_stale(dep(co4), f2, bare)
+        assert submodule.pin_stale(dep(co4), f1, submodule.pin_text(int(at4(f1)), f"nar:{tree4(f1)}"))  # the date tells nothing
+        assert len(submodule.heal_pins(co4, wb4, False)) == 1 and sh(co4, "show", f":{pin_file}") == bare.strip()
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": "2098-01-01T00:00:00Z"}):
+            assert at4(submodule.prepare_one(dep(co4), wb4, "the fallback").landed) == at4(s1)
+        told = submodule.sync(wb4, None)
+        assert len(told) == 1 and "rewritten" in told[0] and not sh(co4, "status", "--porcelain"), told
+        assert dep_ref(f"{submodule.PAST_REFS}/{wb4}/{s1}") == s1 and submodule.pin_stale(dep(co4), f2, bare)
+        # The next increment, and its undeploy: the worktree back on the
+        # branch's tip of the increment before, message commits and all.
+        put(ax4, "tool4.py", "four, more\n")
+        noted = warned(lambda: submodule.sync(wb4, "dep: more"))
+        f3 = sh(ax4, "rev-parse", "HEAD")
+        s3 = submodule.built(ax4, f3)
+        assert pinned(co4) == f3 and at4(s3, "%P") == f3 and not noted, noted
+        assert dep_ref(f"{submodule.PAST_REFS}/{wb4}/{s3}") == s3
+        sh(co4, "commit", "--quiet", "-m", "dep: more")
+        assert unioned4()[0] == s3
+        # Two branches' pins met in a union: the one holding the other as
+        # it is (its pin file names what is built of it), else the merge
+        # of what is built of each, which a commit of the message alone
+        # on either leaves as it was.
+        assert submodule.union_rev(dep(co4), co4, f3, f1) == f3
+        aside = out_at(ax4, seven, "another branch's")
+        merged = submodule.union_rev(dep(co4), co4, f3, aside)
+        assert merged is not None and at4(merged, "%P").split() == [s3, aside] and files4(merged) == files4(s3)
+        assert submodule.built(ax4, merged) == merged
+        put(ax4, "COMMIT_MSG.md", "dep: four and more\n", "the message alone")
+        assert submodule.union_rev(dep(co4), co4, sh(ax4, "rev-parse", "HEAD"), aside) == merged
+        sh(ax4, "reset", "--quiet", "--hard", f3)
+        tip = sh(co4, "rev-parse", "HEAD")
+        # What an older increment's pin file names stays pinned, and kept
+        # on the origin by the branch's push: a union may carry the branch there.
+        sh(co4, "push", "--quiet", "--force", "origin", wb4)
+        sh(co4, *checkout.fetch_args())
+        assert pin4(f"{tip}~2")["built"] == s1 and {s1, s3} <= submodule.pinned_revs(dep(co4))
+        sh(ax4, "push", "--quiet", "origin", f":{submodule.PAST_REFS}/{wb4}/{s1}")
+        sh(ax4, "update-ref", "-d", f"{submodule.PAST_REFS}/{wb4}/{s1}")
+        submodule.push_branch(dep(co4), wb4)
+        assert dep_ref(f"{submodule.PAST_REFS}/{wb4}/{s1}") == s1
+        # Under a gitlink conflict the union takes the pin file of the
+        # branch whose pin holds the other's, as that branch has it -
+        # written anew when it is not that pin's.
+        env = {**os.environ, "GIT_INDEX_FILE": str(d / "aside-index")}
+
+        def aside4(rev: str, text: str) -> str:
+            """Another checkout's increment on the first here: the pin on `rev`, its file `text`."""
+            blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=co4, input=text, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+            for cmd in (["read-tree", f"{tip}~2"], ["update-index", "--cacheinfo", f"160000,{rev},{path}",
+                                                   "--cacheinfo", f"100644,{blob},{pin_file}"]):
+                subprocess.run(["git", *cmd], cwd=co4, env=env, check=True)
+            tree = subprocess.run(["git", "write-tree"], cwd=co4, env=env, check=True, capture_output=True, text=True).stdout.strip()
+            return sh(co4, "commit-tree", tree, "-p", f"{tip}~2", "-m", f"another checkout's, on {rev}")
+
+        other, off = aside4(f2, raw), aside4(f3, submodule.pin_text(1, "nar:0"))
+        for ours, theirs in ((tip, other), (other, tip), (other, off), (off, other)):
+            wt = d / "union4"
+            sh(co4, "worktree", "add", "--quiet", "--detach", str(wt), ours)
+            try:
+                assert subprocess.run(["git", "merge", "--quiet", "--no-edit", theirs], cwd=wt, capture_output=True,
+                                      check=False).returncode == 1
+                assert submodule.solve_union(wt, path) and submodule.solve_union(wt, pin_file)
+                assert (sh(wt, "rev-parse", f":{path}"), sh(wt, "show", f":{pin_file}")) == (f3, sh(co4, "show", f"{tip}:{pin_file}"))
+                assert not sh(wt, "ls-files", "-u")
+                submodule.pin_built(wt)
+                assert sh(wt, "rev-parse", f":{path}") == s3 and "built" not in json.loads(sh(wt, "show", f":{pin_file}"))
+            finally:
+                sh(co4, "worktree", "remove", "--force", str(wt))
+        # An increment's fate is told from it as a union builds it: one a
+        # reset dropped, its submodule pin the union's still, is abandoned.
+        built4 = submodule.as_built(tip, co4)
+        assert sh(co4, "rev-parse", f"{built4}:{path}") == s3 and sh(co4, "rev-parse", f"{built4}^") == tip
+        assert submodule.as_built("refs/remotes/origin/main", co4) == "refs/remotes/origin/main"
+        union4 = sh(co4, "commit-tree", f"{built4}^{{tree}}", "-p", "refs/remotes/origin/main", "-m", "a union")
+        put(co4, "dropped.txt", "x\n", "an increment since dropped")
+        dropped = sh(co4, "rev-parse", "HEAD")
+        sh(co4, "reset", "--quiet", "--hard", tip)
+        assert checkout.increment_fate(wb4, dropped, union4, None, tip) == "abandoned"
+        assert checkout.increment_fate(wb4, tip, union4, None, f"{tip}^") == "kept"
+        moved = submodule.moved_pins(co4, wb4, tip, f"{tip}^")
+        assert [(s.name, was) for s, was in moved] == [("dep", f2)], moved
+        sh(co4, "reset", "--quiet", "--keep", f"{tip}^")
+        submodule.undeploy_pins(moved, wb4)
+        assert sh(ax4, "rev-parse", "HEAD") == f2 and dep_ref(f"refs/heads/{wb4}") == f2
+        assert (ax4 / "COMMIT_MSG.md").read_text() == "dep: four, reworded\n"
+        assert submodule.sync(wb4, None) == [] and pinned(co4) == f2 and not sh(co4, "status", "--porcelain")
+        # Main pinning the submodule elsewhere: the checkout's rebase takes
+        # the worktree onto the default branch and pins each increment on
+        # its commit's rewrite, the pin file saying what is built of it,
+        # which the push keeps on the origin.
+        sh(dep_seed, "fetch", "--quiet")
+        sh(dep_seed, "reset", "--quiet", "--hard", "origin/main")
+        put(dep_seed, "eight.txt", "8\n", "upstream eight")
+        sh(dep_seed, "push", "--quiet", "origin", "HEAD:main")
+        eight = sh(dep_seed, "rev-parse", "HEAD")
+        sh(seed, "update-index", "--cacheinfo", f"160000,{eight},{path}")
+        sh(seed, "commit", "--quiet", "-m", "pinned on eight")
+        sh(seed, "push", "--quiet", "origin", "HEAD:main")
+        submodule.FETCHED.clear()
+        sh(co4, "fetch", "--quiet")
+        with contextlib.redirect_stdout(io.StringIO()):
+            checkout.ensure_rebased()
+        r2 = sh(ax4, "rev-parse", "HEAD")
+        r1 = sh(ax4, "rev-parse", f"{r2}^")
+        assert r2 != f2 and r1 != f1 and sh(ax4, "rev-parse", f"{r1}^") == eight, (r1, r2)
+        assert pinned(co4) == r2 and sh(co4, "rev-parse", f"HEAD^:{path}") == r1 and not sh(co4, "status", "--porcelain")
+        s4 = submodule.built(ax4, r2)
+        assert at4(s4, "%P") == r1 and "COMMIT_MSG.md" not in files4(s4) and "eight.txt" in files4(s4)
+        assert pin4("HEAD")["built"] == s4 == pin4("HEAD^")["built"]
+        assert dep_ref(f"refs/heads/{wb4}") == r2 and dep_ref(f"{submodule.PAST_REFS}/{wb4}/{s4}") == s4
+        assert submodule.PENDING == {}
+        by_tree.stop()
         os.chdir(co)
     say("submodules: ok")
 

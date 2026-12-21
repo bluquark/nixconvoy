@@ -16,7 +16,11 @@ work branch - or, in a clone, the repository's own working tree checked
 out on that branch.  A deploy commits the worktree's staged
 state onto that branch, pushes it and stages the gitlink on the pushed
 rev, so the increment carries the submodule as a tree change, which the
-union, the eval memo and the provenance handle like any other.  `land` lands
+union, the eval memo and the provenance handle like any other.  A
+MSG_FILE the branch tracks is no more part of a build here than the
+checkout's own: the pin file holds the facts of what is built of such a
+rev and names it (built), and the deploy's union pins that instead
+(pin_built).  `land` lands
 the branch on the repository's default branch first and pins the
 gitlink there; `undeploy` resets it onto the pin of the rev the checkout
 goes back to (`--back-to origin/main`: the gitlink restored to
@@ -62,6 +66,7 @@ from .checkout import (
     identity_of,
     landed_prefix,
     landing_message,
+    listed_tips,
     message_on_file,
     owned,
     rebase_hint,
@@ -70,7 +75,7 @@ from .checkout import (
     staged_differs,
     tree_less_msg,
 )
-from .config import MSG_FILE, main_ref, main_short
+from .config import MSG_FILE, cfg, main_ref, main_short
 from .guard import decide
 from .proc import Fail, die, git, git_remote, is_ancestor, ok, out, run, solve_with_mergiraf
 from .wire import Ok, Onto, RebaseParams, RepoNames
@@ -78,9 +83,10 @@ from .wire import Ok, Onto, RebaseParams, RepoNames
 # On a submodule's origin: every tip a branch left behind (a reset, a
 # rebase, its removal) as refs/nixconvoy/past/<branch>/<sha>, since nix
 # fetches a rev only while a ref holds it and a work branch pushed goes
-# on pinning the old tip until its next deploy's push; a landing deletes
-# those no ref of this repository's origin (a work branch, a deploy
-# record, an announcement) pins any more.
+# on pinning the old tip until its next deploy's push, and the commits
+# its checkout's pin files name as built that the branch does not hold
+# (stripped); a landing deletes those no ref of this repository's origin
+# (a work branch, a deploy record, an announcement) pins any more.
 PAST_REFS = "refs/nixconvoy/past"
 # On a submodule's origin: the merges of its branches the deploys' unions
 # carry (union_rev), refs/nixconvoy/union/<input>/<sha>, kept.
@@ -137,10 +143,14 @@ def main_checkouts() -> list[Path]:
 def pin_file_of(name: str, path: str) -> str:
     """The submodule's pin file, in its gitlink's directory:
     .nixconvoy_submodule_<name>.json, kept by every pin (set_pin): the
-    pinned commit's date and the NAR hash of its tree (pin_text) - what a
-    nix evaluation, which reads no gitlink, needs of the pin: the tree as
-    this flake's source inlines it, content-addressed with no fetch
-    (`builtins.path` with the hash), and a date for a version."""
+    date of the commit a deploy builds of the pin and the NAR hash of its
+    tree (pin_text) - what a nix evaluation, which reads no gitlink,
+    needs of the pin: the tree as this flake's source inlines it,
+    content-addressed with no fetch (`builtins.path` with the hash), and
+    a date for a version - and, under "built", that commit when it is
+    not the pinned one (built: the pinned tree less its MSG_FILE, which
+    an evaluation of the tree as pinned has to filter out to meet the
+    hash)."""
     d = path.rpartition("/")[0]
     return f"{d}/.nixconvoy_submodule_{name}.json" if d else f".nixconvoy_submodule_{name}.json"
 
@@ -274,17 +284,41 @@ def pin_at(commit: str, path: str, cwd: Path) -> str | None:
     return rev_in(cwd, f"{commit}:{path}")
 
 
-def set_pin(sub: Sub, sha: str, top: Path) -> None:
+def set_pin(sub: Sub, sha: str, top: Path, *, own: bool = False) -> None:
     """The index of `top` pinning the submodule on `sha`, staged, with its
-    pin file (a conflict on either resolved so); the file's content comes
+    pin file (a conflict on either resolved so; `own`: pin_content's); the file's content comes
     first, so a pin whose facts cannot be had (pin_content) moves nothing."""
-    text = pin_content(sub, sha, top)
+    text = pin_content(sub, sha, top, own=own)
     git("update-index", "--add", "--cacheinfo", f"{GITLINK},{sha},{sub.path}", cwd=str(top))
     put_pin(sub, text, top)
 
 
-def pin_text(committed: int, nar: str) -> str:
-    return json.dumps({"committed": committed, "narHash": nar}, indent=2, sort_keys=True) + "\n"
+def pin_text(committed: int, nar: str, built: str | None = None) -> str:
+    """The pin file of a pin a deploy builds as the commit dated
+    `committed` with the tree hashing to `nar`: `built`, when not the
+    pinned one."""
+    extra = {"built": built} if built else {}
+    return json.dumps({"committed": committed, "narHash": nar, **extra}, indent=2, sort_keys=True) + "\n"
+
+
+def recorded(text: str) -> str | None:
+    """The rev the pin file content `text` names as built in place of its
+    pin, None when it names none (a well-formed one)."""
+    try:
+        rev = json.loads(text)["built"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return rev if isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{40,64}", rev) else None
+
+
+def recorded_in(top: Path, pin_file: str, commits: list[str]) -> set[str]:
+    """The revs the pin files `pin_file` of `commits` (the repository of
+    `top`'s) name as built in place of their pins."""
+    listing = run(["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"], cwd=str(top),
+                  input="".join(f"{c}:{pin_file}\n" for c in commits), check=False).stdout
+    blobs = {ln.split()[0] for ln in listing.splitlines() if ln.endswith(" blob")}
+    said = (recorded(run(["git", "cat-file", "blob", blob], cwd=str(top), check=False).stdout) for blob in sorted(blobs))
+    return {rev for rev in said if rev is not None}
 
 
 def has_commit(repo: Path, sha: str) -> bool:
@@ -310,16 +344,60 @@ def tree_of(repo: Path, sha: str) -> str:
     return out(["git", "rev-parse", f"{sha}^{{tree}}"], cwd=str(repo))
 
 
-def later_tree(repo: Path, tree: str, since: int) -> bool:
+def later_tree(d: Path, tree: str, since: int) -> bool:
     """Whether a ref of the origin's, as fetched, holds a commit of another
-    tree than `tree` dated `since` or later: a branch's tip, one it left
+    tree than `tree`, MSG_FILE aside (no build carries one: built), dated
+    `since` or later: a branch's tip, one it left
     behind (PAST_REFS: an undeploy's, a reset's) or a union (UNION_REFS).
     The past refs gone were dated no later than the default branch
     (prune_past_refs)."""
-    held = out(["git", "for-each-ref", "--format=%(committerdate:unix) %(tree)",
-                "refs/remotes/origin/", f"{PAST_REFS}/", f"{UNION_REFS}/"], cwd=str(repo))
-    commits = (ln.split() for ln in held.splitlines())  # a ref of no commit: nothing but the space
-    return any(int(c[0]) >= since and c[1] != tree for c in commits if len(c) == 2)
+    held = out(["git", "for-each-ref", "--format=%(committerdate:unix) %(tree) %(objectname)",
+                "refs/remotes/origin/", f"{PAST_REFS}/", f"{UNION_REFS}/"], cwd=str(d))
+    commits = (ln.split() for ln in held.splitlines())  # a ref of no commit: no tree
+    return any(int(c[0]) >= since and c[1] != tree and tree_less_msg(c[2], str(d)) != tree
+               for c in commits if len(c) == 3)
+
+
+def has_msg(d: Path, sha: str) -> bool:
+    return ok(["git", "cat-file", "-e", f"{sha}:{MSG_FILE}"], cwd=str(d))
+
+
+def stripped(d: Path, sha: str) -> str:
+    """`sha` less its MSG_FILE: a commit on top of it, dated as it is and
+    the same wherever it is made, which no branch holds (push_branch
+    keeps on the origin those its checkout's pin files name)."""
+    at = commit_time(d, sha)
+    env = {**MACHINE_ENV, "GIT_AUTHOR_DATE": f"@{at} +0000", "GIT_COMMITTER_DATE": f"@{at} +0000"}
+    return out(["git", "commit-tree", tree_less_msg(sha, str(d)), "-p", sha, "-m", strings.SUBMODULE_BUILT_SUBJECT()],
+               cwd=str(d), env=env)
+
+
+def built(d: Path, sha: str) -> str:
+    """What a deploy builds of the pin `sha`, in the submodule repository
+    of `d`: `sha` itself unless it tracks a MSG_FILE, which is no part of
+    a build - so that a landing (the file left out, as from any landed
+    tree) keeps what was built, its date and hash.  Then the newest commit
+    `sha` holds beyond the default branch as fetched that changes anything
+    else (a commit of the message alone changes no build), itself when it
+    tracks no MSG_FILE, else stripped of it; where `sha` left the default
+    branch when it holds none."""
+    if not has_msg(d, sha):
+        return sha
+    default = default_branch_of(d)
+    upstream = [f"refs/remotes/origin/{default}"] if default else []
+    last = out(["git", "log", "-1", "--format=%H", sha, *(f"^{u}" for u in upstream), "--", ".",
+                f":(exclude){MSG_FILE}"], cwd=str(d))
+    if not last:
+        return out(["git", "merge-base", *upstream, sha], cwd=str(d)) if upstream else sha
+    return stripped(d, last) if has_msg(d, last) else last
+
+
+def kept(d: Path, rev: str) -> bool:
+    """Whether the origin, as fetched, keeps `rev` for nix to fetch: a
+    branch holds it, or a ref under PAST_REFS (push_branch puts there
+    what its checkout's pins name)."""
+    return bool(out(["git", "for-each-ref", "--count=1", "--contains", rev, "refs/remotes/origin/", f"{PAST_REFS}/"],
+                    cwd=str(d)))
 
 
 def nar_hash(name: str, repo: Path, sha: str) -> str:
@@ -340,11 +418,17 @@ def nar_hash(name: str, repo: Path, sha: str) -> str:
     return found
 
 
-def pin_content(sub: Sub, sha: str, top: Path) -> str:
+def pin_content(sub: Sub, sha: str, top: Path, *, own: bool = False) -> str:
     """The pin file's content for the pin `sha` (pin_text), from the
-    submodule's repository (with_commit)."""
+    submodule's repository (with_commit): the facts of what a deploy
+    builds of it (built), that commit named when it is another and the
+    origin keeps it (kept: a union pins a named one, and nix fetches no
+    other) or will before the pin leaves here (`own`: the pin of the
+    worktree's branch, which push_branch pushes with what its pins name)."""
     repo = with_commit(sub, sha, top)
-    return pin_text(commit_time(repo, sha), nar_hash(sub.name, repo, sha))
+    rev = built(repo, sha)
+    named = rev != sha and (own or kept(repo, rev))
+    return pin_text(commit_time(repo, rev), nar_hash(sub.name, repo, rev), rev if named else None)
 
 
 def put_pin(sub: Sub, text: str, top: Path) -> None:
@@ -352,21 +436,25 @@ def put_pin(sub: Sub, text: str, top: Path) -> None:
     git("add", "--", sub.pin_file, cwd=str(top))
 
 
-def write_pin(sub: Sub, sha: str | None, top: Path) -> None:
+def write_pin(sub: Sub, sha: str | None, top: Path, *, own: bool = False) -> None:
     """The submodule's pin file under `top` for the pin `sha`
-    (pin_content), staged; removed for None (no gitlink)."""
+    (pin_content, `own` its), staged; removed for None (no gitlink)."""
     if sha is None:
         git("rm", "--quiet", "--force", "--ignore-unmatch", "--", sub.pin_file, cwd=str(top))
         (top / sub.pin_file).unlink(missing_ok=True)
         return
-    put_pin(sub, pin_content(sub, sha, top), top)
+    put_pin(sub, pin_content(sub, sha, top, own=own), top)
 
 
 def pin_stale(sub: Sub, cur: str | None, have: str | None) -> bool:
     """Whether the pin file content `have` (None: no file) is not what
     the pin `cur` (None: no gitlink) calls for: a file without a gitlink
-    or the reverse, one malformed, or one whose date is not the pinned
-    commit's - told from the repository cloned here, when it holds the
+    or the reverse, one malformed, or one that is not of what a deploy
+    builds of the pin (pin_content): another commit's date, another rev
+    named, or none while the origin keeps that rev - and until it does,
+    another tree's hash (a date the pin shares with what is built of it
+    tells nothing)
+    - told from the repository cloned here, when it holds the
     commit (nothing is fetched to tell: a gitlink moved by hand is caught
     where the submodule is worked on)."""
     if cur is None or have is None:
@@ -378,9 +466,14 @@ def pin_stale(sub: Sub, cur: str | None, have: str | None) -> bool:
         return True
     if not isinstance(committed, int) or not isinstance(nar, str) or not nar:
         return True
+    if "built" in d and recorded(have) is None:
+        return True
     if not cloned(sub) or not has_commit(sub.repo, cur):
         return False
-    return committed != commit_time(sub.repo, cur)
+    rev, said = built(sub.repo, cur), recorded(have)
+    if committed != commit_time(sub.repo, rev) or said not in (None, rev) or (said is not None and rev == cur):
+        return True
+    return said is None and rev != cur and (kept(sub.repo, rev) or nar != nar_hash(sub.name, sub.repo, rev))
 
 
 def heal_pins(top: Path, wb: str | None, dry: bool) -> list[str]:
@@ -508,15 +601,19 @@ def pinned_revs(sub: Sub) -> set[str]:
     """Every rev of the submodule pinned by a ref this repository's origin
     holds, as fetched: its branches (main, the work branches, the deploy
     records') and the deploys' announcements under way with the records
-    they carry (their parents)."""
+    they carry (their parents) - and what their pin files name as built
+    of those pins, each increment's of the work branches too (a union
+    may carry a branch at one, built)."""
     commits = set(out(["git", "for-each-ref", "--format=%(objectname)", "refs/remotes/origin/"]).split())
     pending = out(["git", "for-each-ref", "--format=%(objectname)", PENDING_REFS]).split()
     if pending:
         commits.update(out(["git", "rev-list", "--no-walk", "--parents", *pending]).split())
     listing = run(["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
                   input="".join(f"{c}:{sub.path}\n" for c in sorted(commits)), check=False).stdout
+    work = [tip for b, tip in listed_tips().items() if b != cfg().names.main]
+    increments = out(["git", "rev-list", *work, "--not", main_ref()]).split() if work else []
     return {sha for sha, typ in (ln.split() for ln in listing.splitlines() if len(ln.split()) == 2)
-            if typ == "submodule"}
+            if typ == "submodule"} | recorded_in(Path.cwd(), sub.pin_file, sorted(commits | set(increments)))
 
 
 def prune_past_refs(sub: Sub) -> None:
@@ -626,8 +723,10 @@ def repository(sub: Sub, top: Path) -> Path:
 
 def union_rev(sub: Sub, top: Path, ours: str, theirs: str) -> str | None:
     """The rev carrying both `ours` and `theirs`, two pins of the
-    submodule: the one containing the other, else their merge (mergiraf on
-    the conflicts) as a deterministic commit pushed to UNION_REFS/<name>/<sha>
+    submodule: the one containing the other, else the merge of what a
+    deploy builds of each (built: a commit of a MSG_FILE alone on either
+    changes none of it; mergiraf on the conflicts) as a deterministic
+    commit pushed to UNION_REFS/<name>/<sha>
     on the origin, to be pinned there; None when they conflict (said on
     stderr)."""
     repo = repository(sub, top)
@@ -642,7 +741,8 @@ def union_rev(sub: Sub, top: Path, ours: str, theirs: str) -> str | None:
             return ours
         if is_ancestor(ours, theirs, cwd=str(repo)):
             return theirs
-        sha = merge_commit(sub.name, repo, ours, theirs, strings.SUBMODULE_UNION_SUBJECT(name=sub.name))
+        sha = merge_commit(sub.name, repo, built(repo, ours), built(repo, theirs),
+                           strings.SUBMODULE_UNION_SUBJECT(name=sub.name))
         if sha is None:
             return None
         ref = f"{UNION_REFS}/{sub.name}/{sha}"
@@ -657,26 +757,90 @@ def union_rev(sub: Sub, top: Path, ours: str, theirs: str) -> str | None:
 def solve_union(wt: Path, path: str) -> bool:
     """A deploy's union: the gitlink `path` conflicted in the union
     worktree `wt` (another branch pinned the submodule too) pinned on the
-    union of the two revs (union_rev), staged; its pin file conflicted
+    union of the two revs (union_rev), staged - under one branch's own
+    pin, that branch's pin file when it is the pin's (pin_stale), which
+    names what its checkout keeps on the origin; its pin file conflicted
     (both moved the pin) solved with the gitlink, whichever comes first.
     Whether it resolved."""
     sub = owner(wt, path)
     if sub is None:
         return False
     stages = gitlink_stages(wt, sub.path)
-    if not stages:  # the pin file alone, or resolved with its gitlink already: rewritten from the gitlink
+    if not stages:  # the pin file alone (rewritten from the gitlink), or resolved with its gitlink already
         cur = pin(sub, wt)
         if cur is None:
             return False
-        set_pin(sub, cur, wt)
+        if out(["git", "ls-files", "-u", "--", sub.pin_file], cwd=str(wt)):
+            set_pin(sub, cur, wt)
         return True
     if 2 not in stages or 3 not in stages:
         return False
     sha = union_rev(sub, wt, stages[2], stages[3])
     if sha is None:
         return False
-    set_pin(sub, sha, wt)
+    side = run(["git", "show", f":{2 if sha == stages[2] else 3}:{sub.pin_file}"], cwd=str(wt), check=False)
+    if sha in (stages[2], stages[3]) and side.returncode == 0 and not pin_stale(sub, sha, side.stdout):
+        git("update-index", "--add", "--cacheinfo", f"{GITLINK},{sha},{sub.path}", cwd=str(wt))
+        put_pin(sub, side.stdout, wt)
+    else:
+        set_pin(sub, sha, wt)
     return True
+
+
+def unnamed(text: str) -> str | None:
+    """The pin file content `text` for a pin on the very rev it names as
+    built: its facts alone, as a landing of that tree leaves them.  None
+    when it names none."""
+    if recorded(text) is None:
+        return None
+    d = json.loads(text)
+    return pin_text(d.get("committed"), d.get("narHash"))
+
+
+def pin_built(wt: Path) -> None:
+    """A deploy's union, in its worktree `wt`: each pin whose file names
+    another rev as built of it put on that rev, the file on its facts
+    alone (unnamed), staged."""
+    for name, e in entries(wt).items():
+        pin_file = pin_file_of(name, e.path)
+        try:
+            text = (wt / pin_file).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        plain = unnamed(text)
+        if plain is not None:
+            git("update-index", "--add", "--cacheinfo", f"{GITLINK},{recorded(text)},{e.path}", cwd=str(wt))
+            (wt / pin_file).write_text(plain, encoding="utf-8")
+            git("add", "--", pin_file, cwd=str(wt))
+
+
+def as_built(commit: str, top: Path) -> str:
+    """`commit` of the repository of `top`'s as a deploy's union builds it
+    (pin_built): a commit on top of it, on no ref, with each such pin on
+    the rev its file names - `commit` itself when none names one."""
+    moved = []
+    for name, e in entries(top).items():
+        pin_file = pin_file_of(name, e.path)
+        p = run(["git", "show", f"{commit}:{pin_file}"], cwd=str(top), check=False)
+        plain = unnamed(p.stdout) if p.returncode == 0 else None
+        if plain is not None:
+            moved.append((e.path, recorded(p.stdout), pin_file, plain))
+    if not moved:
+        return commit
+    fd, tmpidx = tempfile.mkstemp()
+    os.close(fd)
+    try:
+        idx = {"GIT_INDEX_FILE": tmpidx}
+        git("read-tree", commit, env=idx, cwd=str(top))
+        for path, rev, pin_file, plain in moved:
+            blob = out(["git", "hash-object", "-w", "--stdin"], input=plain, cwd=str(top))
+            git("update-index", "--add", "--cacheinfo", f"{GITLINK},{rev},{path}",
+                "--cacheinfo", f"100644,{blob},{pin_file}", env=idx, cwd=str(top))
+        tree = out(["git", "write-tree"], env=idx, cwd=str(top))
+    finally:
+        Path(tmpidx).unlink()
+    return out(["git", "commit-tree", tree, "-p", commit, "-m", strings.SUBMODULE_AS_BUILT_SUBJECT()],
+               env=MACHINE_ENV, cwd=str(top))
 
 
 def solve_rebase(wt: Path, checkout: Path, upstream: str) -> str | None:
@@ -717,7 +881,7 @@ def solve_rebase(wt: Path, checkout: Path, upstream: str) -> str | None:
             cur = pin(sub, wt)
             if cur is None:
                 return strings.SUBMODULE_REBASE_PIN_FILE_ALONE(file=sub.pin_file)
-            set_pin(sub, cur, wt)
+            set_pin(sub, cur, wt, own=True)
             continue
         if 3 not in stages:  # mine (stage 3) is the replayed commit's pin
             return why + strings.SUBMODULE_REBASE_PIN_DELETED(upstream=upstream)
@@ -726,7 +890,7 @@ def solve_rebase(wt: Path, checkout: Path, upstream: str) -> str | None:
             pending, problem = rebase_sub(sub, wb, stages[3], wt, checkout)
             if pending is None:
                 return why + strings.SUBMODULE_REBASE_THEN_PULL(problem=problem)
-        set_pin(sub, counterpart(pending, stages[3], stages.get(2)), wt)
+        set_pin(sub, counterpart(pending, stages[3], stages.get(2)), wt, own=True)
     return None
 
 
@@ -1047,7 +1211,7 @@ def catch_up_one(sub: Sub, wb: str, top: Path) -> str | None:
     if own and rev_in(sub.dir, f"refs/remotes/origin/{wb}") is not None:
         push_branch(sub, wb)
     if pin(sub, top) == was:
-        set_pin(sub, head, top)
+        set_pin(sub, head, top, own=True)
         print(strings.SUBMODULE_PINNED_ON(name=sub.name, rev=head[:12], wb=wb))
     return None
 
@@ -1179,16 +1343,24 @@ def sync(wb: str | None, msg: str | None, *, dry: bool = False, at: str | None =
                 else strings.SUBMODULE_BEHIND_DEFAULT_REBASE(dir=sub.dir)))
         if dry and (rev_in(sub.dir, f"refs/remotes/origin/{wb}") != head or pin(sub, top) != head):
             die(strings.SUBMODULE_UNDEPLOYED_DRY(name=sub.name))
-        if rev_in(sub.dir, f"refs/remotes/origin/{wb}") != head:
+        ahead = rev_in(sub.dir, f"refs/remotes/origin/{wb}") != head
+        if not dry:
             push_branch(sub, wb)
+        if ahead:
             told.append(strings.SUBMODULE_PUSHED_AT(name=sub.name, wb=wb, rev=head[:12]))
         behind = left_behind(sub, pin(sub, top))
         if behind:
             print(strings.SUBMODULE_PIN_LEAVES_BEHIND(name=sub.name, rev=head[:12], n=len(behind),
                                                       commits="\n  ".join(behind)), file=sys.stderr)
         if pin(sub, top) != head:
-            set_pin(sub, head, top)
+            set_pin(sub, head, top, own=True)
             told.append(strings.SUBMODULE_PINNED_ON(name=sub.name, rev=head[:12], wb=wb))
+        elif not dry:
+            # What the push just put on the origin, the pin file may name now.
+            p = run(["git", "show", f":{sub.pin_file}"], cwd=str(top), check=False)
+            if pin_stale(sub, head, p.stdout if p.returncode == 0 else None):
+                write_pin(sub, head, top, own=True)
+                told.append(strings.SUBMODULE_PIN_FILE_REWRITTEN(name=sub.name, file=sub.pin_file, rev=head[:12]))
     return told
 
 
@@ -1342,15 +1514,18 @@ def prepare_one(sub: Sub, wb: str, fallback_msg: str, base: str | None = None) -
         if tree == out(["git", "rev-parse", f"{main}^{{tree}}"], cwd=str(sub.dir)):
             landed = main
         else:
-            # The deployed commit's tree landing as it is: dated as that
-            # commit, so the pin (its date and the tree's hash) and whatever
-            # a deploy built from it stand.  Dated now where another tree
+            # The tree a deploy built of the pin (built, the pin file
+            # being of it) landing as it is: dated as that
+            # commit, so its date and the tree's hash and whatever
+            # a deploy built from them stand.  Dated now where another tree
             # is dated as late: main's, or one a deploy may have pinned
             # since (later_tree), which a pin's date has to pass.
             dated = None
-            deployed_at = commit_time(sub.repo, head)
-            if tree == tree_of(sub.repo, head) and deployed_at > commit_time(sub.repo, main) \
-                    and not later_tree(sub.repo, tree, deployed_at):
+            was_built = built(sub.dir, head)
+            p = run(["git", "show", f":{sub.pin_file}"], cwd=str(top), check=False)
+            deployed_at = commit_time(sub.repo, was_built)
+            if tree == tree_of(sub.repo, was_built) and p.returncode == 0 and not pin_stale(sub, head, p.stdout) \
+                    and deployed_at > commit_time(sub.repo, main) and not later_tree(sub.dir, tree, deployed_at):
                 dated = {"GIT_COMMITTER_DATE": f"{deployed_at} +0000"}
             landed = pending = out(["git", "commit-tree", tree, "-p", main, "-m", msg], cwd=str(sub.dir), env=dated)
             p = git_remote("push", "origin", f"{landed}:{PAST_REFS}/{wb}/{landed}",
@@ -1410,16 +1585,31 @@ def finish_one(landing: Landing) -> bool:
 def push_branch(sub: Sub, wb: str) -> None:
     """The submodule branch's tip onto its origin, leased on the tip
     fetched; a tip it leaves behind (a reset, a rebase) stays under
-    PAST_REFS, pinned by the work branch as pushed until its next push."""
+    PAST_REFS, pinned by the work branch as pushed until its next push,
+    and so, in the same push, do the commits a deploy builds in place of
+    the checkout's pins that no branch holds (built: the tip's, and those
+    the pin files of the work branch's increments name, any of which a
+    union may carry) and the origin, as fetched, does not keep yet."""
     head = rev_in(sub.dir, "HEAD")
     old = rev_in(sub.dir, f"refs/remotes/origin/{wb}")
-    if head is None or old == head:
+    if head is None:
         return
-    past = [f"+{old}:{PAST_REFS}/{wb}/{old}"] if old and not is_ancestor(old, head, cwd=str(sub.dir)) else []
-    p = git_remote("push", "--atomic", "origin", f"+{head}:refs/heads/{wb}", *past,
-                   f"--force-with-lease=refs/heads/{wb}:{old or ''}", cwd=str(sub.dir), check=False)
+    d = str(sub.dir)
+    top = sub.dir.parents[len(Path(sub.path).parts) - 1]
+    increments = run(["git", "rev-list", f"refs/heads/{wb}", "--not", main_ref()], cwd=str(top), check=False).stdout.split()
+    hold = [rev for rev in sorted({built(sub.dir, head)} | recorded_in(top, sub.pin_file, increments))
+            if has_commit(sub.dir, rev) and not is_ancestor(rev, head, cwd=d)
+            and rev_in(sub.dir, f"{PAST_REFS}/{wb}/{rev}") != rev]
+    if old == head and not hold:
+        return
+    tip = [] if old == head else [f"+{head}:refs/heads/{wb}", f"--force-with-lease=refs/heads/{wb}:{old or ''}"]
+    past = [f"+{old}:{PAST_REFS}/{wb}/{old}"] if old and not is_ancestor(old, head, cwd=d) else []
+    p = git_remote("push", "--atomic", "origin", *tip, *past, *(f"+{rev}:{PAST_REFS}/{wb}/{rev}" for rev in hold),
+                   cwd=d, check=False)
     if p.returncode != 0:
         die(strings.SUBMODULE_PUSH_BRANCH_FAILED(name=sub.name, wb=wb, stderr=(p.stderr or "").strip()))
+    for rev in hold:
+        git("update-ref", f"{PAST_REFS}/{wb}/{rev}", rev, cwd=d)
 
 
 def reset_one(sub: Sub, wb: str) -> None:

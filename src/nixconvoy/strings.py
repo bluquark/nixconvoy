@@ -637,6 +637,8 @@ SUBMODULE_OFF_BRANCH_SWITCH = M("submodule {name} ({dir}) is on {cur}, not {wb}:
 SUBMODULE_MERGE_CONFLICT = M("note: submodule {name}: {ours} and {theirs} conflict in {path}")
 SUBMODULE_NOT_ON_ORIGIN = M("note: submodule {name}: {sha} is not on its origin")
 SUBMODULE_UNION_SUBJECT = M("union of {name}")
+SUBMODULE_BUILT_SUBJECT = M("as built: without {MSG_FILE}")
+SUBMODULE_AS_BUILT_SUBJECT = M("as built: the submodules' pins")
 SUBMODULE_UNION_PUSH_FAILED = M("submodule {name}: pushing its union to {ref} failed:\n{stderr}")
 SUBMODULE_UNION_DONE = M("submodule {name}: union of {ours} and {theirs} is {sha}, on {ref}")
 

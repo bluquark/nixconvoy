@@ -1648,7 +1648,10 @@ def increment_fate(branch: str, tip: str, union: str, checkout: str | None, at: 
             return "kept"
     elif checkout and Path(checkout).is_dir() and branch_at(Path(checkout)) == branch:
         return "kept"
-    p = run(["git", "merge-tree", "--write-tree", "--messages", union, tip], check=False)
+    from . import submodule  # noqa: PLC0415 - submodule builds on this module
+
+    # As the union has it: its submodule pins on what a deploy builds of them.
+    p = run(["git", "merge-tree", "--write-tree", "--messages", union, submodule.as_built(tip, Path.cwd())], check=False)
     if p.returncode == 1:  # conflicts; any other failure is git's own
         return "unknown"
     if p.returncode != 0:
