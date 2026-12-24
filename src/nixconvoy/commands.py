@@ -594,6 +594,7 @@ def close_worktrees(names: list[str], *, force: bool = False) -> None:
                     remove_sub(d, [identity_of(d, branch_at(d)).wb or ""])
                     verdict = strings.CLOSE_REMOVED_FORCE
                 else:
+                    submodule.refuse_repositories(d)
                     why = prune_one(d, named=bool(names), own_session_ends=bool(names), fetched=fetched)
                     verdict = strings.CLOSE_EMPTY_REMOVED if why is None else strings.CLOSE_KEPT(why=why)
                     style = "green" if why is None else "yellow"
@@ -607,7 +608,8 @@ def close_worktrees(names: list[str], *, force: bool = False) -> None:
 def close_submodules(names: list[str], *, force: bool = False) -> None:
     """`close <input> ...`: each submodule worktree removed with its
     branch, unless that would lose work (`force`: removed anyway, the pin
-    put back to origin/main's when it named the branch's work, staged).
+    put back to origin/main's when it named the branch's work, staged),
+    but never one holding its repository (refuse_repository).
     One kept or failing stops none of the others; the run then fails."""
     git_remote(*fetch_args("--no-auto-gc"), check=False)
     top = Path.cwd()
@@ -615,6 +617,7 @@ def close_submodules(names: list[str], *, force: bool = False) -> None:
     for name in names:
         try:
             sub = submodule.present_one(top, name)
+            submodule.refuse_repository(sub)
             why = submodule.keeps(sub, top)
             if why is not None and not force:
                 die(strings.CLOSE_SUBMODULE_KEPT(name=name, why=why))
@@ -947,10 +950,11 @@ def finish(wb: str, lease: str, onto: str | None = None) -> None:
 def remove_sub(here: Path, branches: list[str]) -> None:
     """`close --force`: the subagent worktree `here` removed with its
     branches (`branches` and whatever it has checked out) and its submodules,
-    here and on origin, whatever they hold; the process ends up in the
-    parent."""
+    here and on origin, whatever they hold but a repository
+    (refuse_repositories); the process ends up in the parent."""
     parent = sub_parent(here)
     assert parent is not None
+    submodule.refuse_repositories(here)
     names = sub_branches(here, branch_at(here), [b for b in branches if b])
     # Under the name lock, so no create reuses it between the check and the
     # removal; git holds it too, through a kill of this process.
@@ -1466,6 +1470,7 @@ def close_checkout(path: Path, *, force: bool = False) -> None:
     if wb is None:
         die(strings.CLOSE_MAIN_CHECKOUT_ON(path=d, branch=cur) if cur
             else strings.CLOSE_MAIN_CHECKOUT_DETACHED(path=d))
+    submodule.refuse_repositories(d)
     head = out(["git", "rev-parse", "HEAD"], cwd=str(d))
     # Its submodule worktrees are its own (removed with it): a pin they moved is not an edit.
     edits = [ln for ln in run(["git", "status", "--porcelain"], cwd=str(d), check=False).stdout.splitlines()

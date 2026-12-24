@@ -3675,6 +3675,10 @@ def submodule_cases(d: Path) -> None:
             told = submodule.sync(wb4, "dep: its message")
         f2 = sh(ax4, "rev-parse", "HEAD")
         assert f2 != f1 and pinned(co4) == f2 and submodule.built(ax4, f2) == s1 and len(told) == 2, told
+        # A repository of the user's own, not under modules/: no core.worktree in it.
+        plain4 = d / "plain4"
+        sh(d, "clone", "--quiet", "--branch", wb4, sh(ax4, "remote", "get-url", "origin"), str(plain4))
+        assert submodule.built(plain4 / ".git", f1) == s1 == submodule.built(plain4 / ".git", f2)
         assert pin4() == pin4("HEAD")
         sh(co4, "commit", "--quiet", "-m", "dep: its message")
         assert unioned4() == u1 and not sh(co4, "status", "--porcelain")
@@ -3816,6 +3820,76 @@ def submodule_cases(d: Path) -> None:
         assert dep_ref(f"refs/heads/{wb4}") == r2 and dep_ref(f"{submodule.PAST_REFS}/{wb4}/{s4}") == s4
         assert submodule.PENDING == {}
         by_tree.stop()
+
+        # A clone made in the submodule's place holds its own repository: no
+        # close, forced or not, of it or of what it is in, deletes that or
+        # changes anything on the way.
+        co16 = d / "homelab16"
+        sh(d, "clone", "--quiet", str(origin), str(co16))
+        sh(co16, "checkout", "--quiet", "-b", "work/tester/16")
+        co17, sub16 = d / "homelab17", co16 / ".claude/worktrees/s"
+        sh(co16, "worktree", "add", "--quiet", "-b", "work/tester/17", str(co17))
+        sh(co16, "worktree", "add", "--quiet", "--lock", "-b", "work/tester/16-s", str(sub16))
+        for top16, close in ((co16, lambda: commands.close_submodules(["dep"], force=True)),
+                            (co17, lambda: commands.close_checkout(co17, force=True)),
+                            (co17, lambda: commands.close_checkout(co17)),
+                            (sub16, lambda: commands.remove_sub(sub16, ["work/tester/16-s"]))):
+            os.chdir(co16)
+            ax16 = top16 / path
+            if not (ax16 / ".git").exists():
+                sh(d, "clone", "--quiet", sh(ax4, "remote", "get-url", "origin"), str(ax16))
+                sh(ax16, "branch", "aside")
+            before = sh(top16, "status", "--porcelain")
+            assert "holds its whole repository" in dies(close) and submodule.own(top16), top16
+            assert sh(ax16, "rev-parse", "aside") and sh(top16, "status", "--porcelain") == before, top16
+        assert checkout.worktree_lock(sub16) is not None
+        # One first added in a linked worktree, its repository in that one's
+        # own git dir: no close of the worktree deletes it, the submodule
+        # closed or not, until it is moved.
+        co18, sub18 = d / "homelab18", co16 / ".claude/worktrees/t"
+        for top18, wb18 in ((co18, "work/tester/18"), (sub18, "work/tester/16-t")):
+            sh(co16, "worktree", "add", "--quiet", "-b", wb18, str(top18))
+            sh(top18, "submodule", "--quiet", "add", sh(ax4, "remote", "get-url", "origin"), "extra")
+            sh(top18 / "extra", "branch", "aside")
+            sh(top18, "commit", "--quiet", "-m", "extra")
+        repo18 = co16 / ".git/worktrees/homelab18/modules/extra"
+        assert submodule.own_modules(co18) == [repo18.resolve()] and submodule.own_modules(co16) == []
+        assert submodule.own(sub18) and "repositories in its git dir" in dies(lambda: commands.remove_sub(sub18, ["work/tester/16-t"]))
+        os.chdir(co16)
+        for populated in (True, False):
+            if not populated:
+                submodule.remove_one(submodule.present_one(co18, "extra"))
+            for force in (True, False):
+                assert "repositories in its git dir" in dies(lambda f=force: commands.close_checkout(co18, force=f)), (populated, force)
+            assert sh(repo18, "rev-parse", "aside") and submodule.own(co18), populated
+        (co16 / ".git/modules").mkdir(exist_ok=True)
+        repo18.rename(co16 / ".git/modules/extra")
+        sh(co16, "merge", "--quiet", "work/tester/18")
+        commands.close_checkout(co18, force=True)
+        sh(co16, "submodule", "--quiet", "update", "--init", "--", "extra")
+        assert not co18.exists() and sh(co16 / "extra", "rev-parse", "aside") and not sh(co16 / "extra", "status", "--porcelain")
+        # An unforced close of a subagent's says the same, and goes through
+        # once the repository is moved, the directories of its name left.
+        def close_t() -> str:
+            shown = io.StringIO()
+            with contextlib.redirect_stdout(shown), contextlib.redirect_stderr(shown):
+                commands.close_worktrees(["t"])
+            return shown.getvalue()
+
+        sh(co16, "push", "--quiet", "origin", "work/tester/16-t:main")
+        sh(co16, *checkout.fetch_args())
+        moved18 = f"{co16.resolve()}/.git/worktrees/t/modules/extra to {co16.resolve()}/.git/modules/extra"
+        assert moved18 in close_t() and sub18.is_dir()
+        submodule.remove_one(submodule.present_one(sub18, "extra"))
+        assert moved18 in close_t() and sub18.is_dir()
+        mods18 = co16 / ".git/worktrees/t/modules"
+        (mods18 / "a").mkdir()
+        (mods18 / "extra").rename(mods18 / "a/b")
+        assert submodule.own_modules(sub18) == [(mods18 / "a/b").resolve()]
+        (mods18 / "a/b").rename(d / "moved18")
+        assert submodule.own_modules(sub18) == []
+        said = close_t()
+        assert not sub18.exists(), said
         os.chdir(co)
     say("submodules: ok")
 
@@ -4537,6 +4611,10 @@ def open_cases(d: Path) -> None:
         sh(plain, "push", "--quiet", "origin", "HEAD:main")
         pw = plain / ".claude/worktrees/x"
         sh(plain, "worktree", "add", "--quiet", "--lock", "-b", "worktree-x", str(pw), "origin/main")
+        mods = plain / ".git/worktrees/x/modules"
+        sh(d, "init", "--quiet", "--bare", str(mods / "m"))
+        assert "would go with it" in dies(lambda: hooks.worktree_remove(str(pw))) and (mods / "m/HEAD").exists()
+        shutil.rmtree(mods)
         hooks.worktree_remove(str(pw))
         assert not pw.exists() and not sh(plain, "branch", "--list", "worktree-x")
         os.chdir(co)

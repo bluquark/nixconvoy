@@ -20,7 +20,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, names, strings
+from . import config, names, strings, submodule
 from .checkout import (
     SESSIONLESS,
     ancestors,
@@ -206,8 +206,9 @@ def removal_keeps(d: Path) -> str | None:
     """Why the worktree-remove hook keeps `d` in any repository: another
     live claude session holds its lock (a `claude --worktree` reuse), it
     has changes (ignored files included: the session's builds and notes)
-    or commits not on origin/main, or a submodule worktree is planted in it
-    (`nixconvoy close` judges and removes both)."""
+    or commits not on origin/main, a submodule worktree is planted in it
+    (`nixconvoy close` judges and removes both), or its git dir holds a
+    submodule's repository."""
     reason = worktree_lock(d)
     if reason is not None and lock_pid_alive(reason) and lock_live(reason):
         return strings.HOOK_KEEP_LOCKED(reason=reason)
@@ -222,6 +223,8 @@ def removal_keeps(d: Path) -> str | None:
         meta, _, sub = ln.partition("\t")
         if meta.startswith("160000") and (d / sub / ".git").exists():
             return strings.HOOK_KEEP_SUBMODULE(path=sub)
+    if held := submodule.own_modules(d):
+        return strings.HOOK_KEEP_MODULES(path=held[0])
     return None
 
 

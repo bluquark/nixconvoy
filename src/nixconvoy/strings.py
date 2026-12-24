@@ -597,6 +597,7 @@ HOOK_REMOVE_KEPT = M("hook worktree-remove: {path} kept: {why}")
 HOOK_KEEP_LOCKED = M("another claude session holds it ({reason})")
 HOOK_KEEP_CHANGES = "it has uncommitted, untracked or ignored changes"
 HOOK_KEEP_COMMITS = M("it carries commits not on {main}")
+HOOK_KEEP_MODULES = M("a submodule's repository would go with it: {path}")
 HOOK_KEEP_SUBMODULE = M("it holds a submodule worktree ({path}), left to {TOOL} close")
 HOOK_SWEEP_STARTED = M("{time} claude session {pid} started: pruning dead sessions' ({top})")
 HOOK_SWEEP_EXITED = M("{time} claude session {pid} exited: pruning its own ({top})")
@@ -759,6 +760,11 @@ SUBMODULE_KEEP_CHANGES = "it has uncommitted or untracked changes"
 SUBMODULE_KEEP_NO_DEFAULT = "its repository's origin has no default branch to judge it against"
 SUBMODULE_KEEP_COMMITS = M("it carries commits not on origin/{default}; land or undeploy this checkout")
 SUBMODULE_KEEP_PIN = M("the tree still pins a rev not on origin/{default}; land or undeploy this checkout")
+SUBMODULE_HOLDS_REPOSITORY = M("submodule {name} is kept: {dir} holds its whole repository, "
+                               "which a close would delete; move it elsewhere first")
+SUBMODULE_OWN_MODULES = M("{top} is kept: closing it would delete the submodule repositories in its git dir; "
+                          "`close <input>` in {top}, then move {moves} - "
+                          "or, where one is there already, delete it once nothing in it is unpushed")
 SUBMODULE_BRANCH_NOT_OURS = M("submodule {name}: {branch} is no work branch of this machine's; kept")
 SUBMODULE_BRANCH_DELETE_FAILED = M("warning: deleting submodule {name}'s {branch} on its origin failed:\n{stderr}")
 SUBMODULE_REMOVED = M("submodule {name}: worktree removed{with_branch}")

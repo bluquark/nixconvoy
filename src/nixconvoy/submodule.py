@@ -1680,11 +1680,68 @@ def undeploy_pins(moved: list[tuple[Sub, str]], wb: str) -> None:
         print(strings.SUBMODULE_UNDEPLOY_RESET(name=sub.name, wb=wb, rev=was[:12], prev=prev[:12]))
 
 
+def holds_repository(sub: Sub) -> bool:
+    """Whether the directory is a clone made there, `.git` in it the
+    repository itself rather than a link to it."""
+    return (sub.dir / ".git").is_dir()
+
+
+def modules_dir(top: Path) -> Path | None:
+    """modules/ in the linked worktree `top`'s own git dir, which goes with
+    it: where git keeps the repository of a submodule it cloned in `top`
+    (repository).  None for a primary worktree."""
+    gitdir = Path(out(["git", "rev-parse", "--path-format=absolute", "--git-dir"], cwd=str(top))).resolve()
+    return None if gitdir == git_common(top) else gitdir / "modules"
+
+
+def own_modules(top: Path) -> list[Path]:
+    """The repositories in `top`'s modules_dir, whether or not their
+    working trees are populated: a submodule's name may hold slashes."""
+    found = []
+    modules = modules_dir(top)
+    for d, dirs, files in modules.walk() if modules else ():
+        if "HEAD" in files:
+            found.append(d)
+            dirs.clear()
+    return sorted(found)
+
+
+def drop_empty_modules(top: Path) -> None:
+    """`top`'s modules_dir gone where it holds no file: git removes no
+    worktree that has one."""
+    modules = modules_dir(top)
+    for d, _, _ in modules.walk(top_down=False) if modules else ():
+        with contextlib.suppress(OSError):
+            d.rmdir()
+
+
+def refuse_repository(sub: Sub) -> None:
+    """Die when a close would delete the submodule's directory with the
+    repository in it: branches and stashes nothing here judges."""
+    if holds_repository(sub):
+        die(strings.SUBMODULE_HOLDS_REPOSITORY(name=sub.name, dir=sub.dir))
+
+
+def refuse_repositories(top: Path) -> None:
+    """Die when a close of the worktree `top` would delete a submodule's
+    repository with it (refuse_repository, own_modules)."""
+    for sub in present(top):
+        refuse_repository(sub)
+    held = own_modules(top)
+    if held:
+        common, modules = git_common(top), modules_dir(top)
+        assert common is not None
+        assert modules is not None
+        die(strings.SUBMODULE_OWN_MODULES(top=top, moves=", ".join(
+            f"{d} to {common / 'modules' / d.relative_to(modules)}" for d in held)))
+
+
 def remove_all(top: Path) -> None:
     """Remove `top`'s submodule worktrees with their branches, here and on
     origin (a subagent worktree's, going with it)."""
     for sub in present(top):
         remove_one(sub)
+    drop_empty_modules(top)
 
 
 def keeps(sub: Sub, top: Path) -> str | None:
@@ -1774,9 +1831,12 @@ def orphaned(top: Path) -> list[str]:
 
 def own(top: Path) -> bool:
     """Whether a submodule worktree under `top` holds anything of its own:
-    edits, or commits its origin's default branch lacks."""
+    edits, commits its origin's default branch lacks, or the repository -
+    or `top` one that goes with it (own_modules)."""
+    if own_modules(top):
+        return True
     for sub in present(top):
-        if out(["git", "status", "--porcelain"], cwd=str(sub.dir)):
+        if holds_repository(sub) or out(["git", "status", "--porcelain"], cwd=str(sub.dir)):
             return True
         default = default_branch_of(sub.repo)
         if default is None or has_own(sub, default):

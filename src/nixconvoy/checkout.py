@@ -1583,7 +1583,9 @@ def tree_less_msg(ref: str, cwd: str | None = None) -> str:
     try:
         idx = {"GIT_INDEX_FILE": tmpidx}
         git("read-tree", ref, env=idx, cwd=cwd)
-        git("update-index", "--force-remove", MSG_FILE, env=idx, cwd=cwd)
+        # Mode 0 removes the entry, whatever the id, also where `cwd` has no work tree.
+        out(["git", "update-index", "--index-info"], env=idx, cwd=cwd,
+            input=f"0 {out(['git', 'rev-parse', ref], cwd=cwd)}\t{MSG_FILE}\n")
         return out(["git", "write-tree"], env=idx, cwd=cwd)
     finally:
         Path(tmpidx).unlink()
