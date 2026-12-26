@@ -7,7 +7,7 @@ name = "nixconvoy"
 # Once that run has passed, move the branch the README installs from:
 #   git push origin vX.Y.Z~0:refs/heads/release
 # A dry run before tagging: gh workflow run release.yml --ref main
-version = "1.0.1"
+version = "1.1.0"
 description = "A NixOS deployment tool designed for multitasking"
 requires-python = ">=3.12"
 license = "Apache-2.0"
